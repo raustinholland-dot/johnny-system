@@ -1,0 +1,2357 @@
+{
+  "updatedAt": "2026-03-13T12:00:00.000Z",
+  "createdAt": "2026-03-11T02:02:45.745Z",
+  "id": "5wsaszM2mUti64h6",
+  "name": "CW-17: Outbound Email Ingestion",
+  "description": null,
+  "active": true,
+  "isArchived": false,
+  "nodes": [
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $input.first().json.insert_sql }}",
+        "options": {}
+      },
+      "id": "c9d0e1f2-a3b4-4c5d-6e7f-8a9b0c1d2e3f",
+      "name": "Postgres: Log Ingestion",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        3970,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "WwO5ZGy91Fw5lSFo",
+          "name": "Clearwater Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "=http://qdrant:6333/collections/deals/points",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.qdrant_payload) }}",
+        "options": {}
+      },
+      "id": "55ee66ff-77aa-4bb8-cc99-001122334455",
+      "name": "HTTP: Qdrant Upsert Attachment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        6220,
+        850
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "xlsx",
+        "binaryPropertyName": "data",
+        "options": {
+          "keepSource": "json"
+        }
+      },
+      "id": "11223344-5566-4778-8990-aabbccddeeff",
+      "name": "Extract from File (XLSX)",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        4720,
+        1000
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": ""
+          },
+          "conditions": [
+            {
+              "id": "dup-check",
+              "leftValue": "={{ $json.cnt }}",
+              "rightValue": "0",
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "e5f6a7b8-c9d0-4e1f-2a3b-4c5d6e7f8a9b",
+      "name": "IF: Not Duplicate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1470,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Split attachments from the normalized outbound email.\n// For each processable attachment, output one item with deal context.\n// If no processable attachments, output empty array (stops this branch).\nconst norm = $('Code: Normalize Outbound').first().json;\n\n// Get deal info from whichever classification path ran\nlet deal_id, company_name;\ntry {\n  const threadMatch = $('Code: Use Thread Match').first().json;\n  deal_id = threadMatch.deal_id;\n  company_name = threadMatch.company_name;\n} catch (e) {\n  try {\n    const aiResult = $('Code: Parse Classification').first().json;\n    deal_id = aiResult.deal_id;\n    company_name = aiResult.company_name;\n  } catch (e2) {\n    deal_id = 'outbound_unmatched';\n    company_name = 'Unknown';\n  }\n}\n\nconst attachments = norm.attachments || [];\n\nconst extMap = {\n  '.pdf': 'pdf_attachment',\n  '.pptx': 'pptx_attachment',\n  '.ppt': 'pptx_attachment',\n  '.xlsx': 'xlsx_attachment',\n  '.xls': 'xlsx_attachment',\n  '.csv': 'csv_attachment',\n  '.docx': 'document',\n  '.doc': 'document',\n  '.eml': 'email_thread'\n};\n\nconst results = [];\nfor (const att of attachments) {\n  if (!att || typeof att !== 'object') continue;\n  const name = (att.name || att.Name || '').trim();\n  if (!name) continue;\n  const nameLower = name.toLowerCase();\n  const contentType = (att.contentType || att.ContentType || '').toLowerCase();\n  const contentBytes = att.contentBytes || att.ContentBytes || '';\n  if (!contentBytes) continue;\n\n  if (nameLower.endsWith('.eml') || contentType === 'message/rfc822') {\n    const raw = Buffer.from(contentBytes, 'base64').toString('utf-8');\n    const blankLineIdx = raw.indexOf('\\n\\n');\n    let bodyText = blankLineIdx >= 0 ? raw.substring(blankLineIdx + 2) : raw;\n    bodyText = bodyText.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();\n    if (!bodyText || bodyText.length < 20) continue;\n\n    results.push({\n      json: {\n        attachment_name: name,\n        attachment_contentBytes: contentBytes,\n        attachment_contentType: contentType || 'message/rfc822',\n        doc_type: 'email_thread',\n        deal_id,\n        company_name,\n        message_id: norm.message_id,\n        subject: norm.subject,\n        sent_at: norm.sent_at,\n        to_emails: norm.to_emails,\n        cc_emails: norm.cc_emails,\n        extracted_text: bodyText,\n        is_eml: true\n      }\n    });\n    continue;\n  }\n\n  const ext = Object.keys(extMap).find(e => nameLower.endsWith(e));\n  if (!ext) continue;\n\n  results.push({\n    json: {\n      attachment_name: name,\n      attachment_contentBytes: contentBytes,\n      attachment_contentType: contentType,\n      doc_type: extMap[ext],\n      deal_id,\n      company_name,\n      message_id: norm.message_id,\n      subject: norm.subject,\n      sent_at: norm.sent_at,\n      to_emails: norm.to_emails,\n      cc_emails: norm.cc_emails\n    }\n  });\n}\n\nif (results.length === 0) {\n  return [];\n}\n\nreturn results;"
+      },
+      "id": "aa11bb22-cc33-4dd4-ee55-ff6677889900",
+      "name": "Code: Split Attachments",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3720,
+        650
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build chunks from extracted attachment text, create ingestion_log entry.\n// Uses attachment-specific message_id: {original_message_id}_att_{filename}\nfunction sq(s) { return s == null ? 'NULL' : \"'\" + String(s).replace(/'/g, \"''\") + \"'\"; }\n\nconst data = $input.first().json;\nconst deal_id = data.deal_id || 'outbound_unmatched';\nconst company_name = data.company_name || 'Unknown';\nconst doc_type = data.doc_type || 'pdf_attachment';\nconst attachmentName = data.attachment_name || 'attachment';\n\n// Create unique message_id for this attachment\nconst attSlug = attachmentName.replace(/[^a-zA-Z0-9]/g, '_').substring(0, 40);\nconst attMessageId = data.message_id + '_att_' + attSlug;\n\nconst text = data.extracted_text || data.text || '';\nif (!text || text.startsWith('[SKIPPED') || text.startsWith('[No ')) {\n  // Nothing to chunk \u2014 skip\n  return [];\n}\n\nconst contextHeader = `[DEAL CONTEXT]\\nDeal: ${company_name} (ID: ${deal_id})\\nDocument Type: ${doc_type}\\nDate: ${data.sent_at}\\nSource: austin.holland@clearwatersecurity.com (OUTBOUND ATTACHMENT)\\nAttachment: ${attachmentName}\\n[END CONTEXT]\\n\\n`;\n\nconst fullText = contextHeader + text;\n\nconst chunkSize = 1800;\nconst chunkOverlap = 180;\nconst chunks = [];\nlet start = 0;\nwhile (start < fullText.length) {\n  const end = Math.min(start + chunkSize, fullText.length);\n  chunks.push(fullText.substring(start, end));\n  start = end - chunkOverlap;\n  if (end >= fullText.length) break;\n}\n\nconst insertSql = `INSERT INTO ingestion_log (message_id, deal_id, attribution_confidence, attribution_status, sender_email, sender_domain, subject, doc_type, chunk_count, qdrant_namespace, classification_reasoning, recipient_email, cc_emails)\\nVALUES (${sq(attMessageId)}, ${sq(deal_id)}, 'high', 'auto_confirmed', 'austin.holland@clearwatersecurity.com', 'clearwatersecurity.com', ${sq(data.subject + ' [' + attachmentName + ']')}, ${sq(doc_type)}, ${chunks.length}, ${sq(deal_id)}, 'Outbound attachment from Austin - auto-attributed by recipient domain', ${sq(data.to_emails)}, ${sq(data.cc_emails)})\\nON CONFLICT (message_id) DO NOTHING`;\n\nreturn chunks.map((chunk, i) => ({\n  json: {\n    deal_id,\n    company_name,\n    message_id: attMessageId,\n    subject: data.subject + ' [' + attachmentName + ']',\n    sent_at: data.sent_at,\n    doc_type,\n    attachment_name: attachmentName,\n    chunk_text: chunk,\n    chunk_index: i,\n    total_chunks: chunks.length,\n    insert_sql: insertSql\n  }\n}));"
+      },
+      "id": "11aa22bb-33cc-4dd4-ee55-ff6677889900",
+      "name": "Code: Build Attachment Chunks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5220,
+        850
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "=http://qdrant:6333/collections/deals/points",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.qdrant_payload) }}",
+        "options": {}
+      },
+      "id": "f2a3b4c5-d6e7-4f8a-9b0c-1d2e3f4a5b6c",
+      "name": "HTTP: Qdrant Upsert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4720,
+        300
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "outbound-email-ingest",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+      "name": "Webhook: Outbound Email",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        250,
+        300
+      ],
+      "webhookId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $input.first().json.insert_sql }}",
+        "options": {}
+      },
+      "id": "22bb33cc-44dd-4ee5-ff66-778899001122",
+      "name": "Postgres: Log Attachment",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        5470,
+        850
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "WwO5ZGy91Fw5lSFo",
+          "name": "Clearwater Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/embeddings",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'text-embedding-3-small', input: $('Code: Build Chunks').first().json.chunk_text }) }}",
+        "options": {}
+      },
+      "id": "d0e1f2a3-b4c5-4d6e-7f8a-9b0c1d2e3f4a",
+      "name": "HTTP: Embed Chunk",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4220,
+        300
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "0uPlAmGz2rZbF75R",
+          "name": "OpenAI API"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Decode base64 XLSX attachment and output as n8n binary for Extract from File node.\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const data = item.json;\n  let base64Content = data.attachment_contentBytes || '';\n  let attachmentName = data.attachment_name || 'attachment.xlsx';\n\n  const metadata = {};\n  for (const key of Object.keys(data)) {\n    if (key !== 'attachment_contentBytes') metadata[key] = data[key];\n  }\n\n  if (!base64Content) {\n    results.push({ json: { ...metadata, extracted_text: '[No XLSX content found]', _skipped: true } });\n    continue;\n  }\n\n  const buffer = Buffer.from(base64Content, 'base64');\n  const ext = attachmentName.toLowerCase().split('.').pop();\n  let mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';\n  if (ext === 'xls') mimeType = 'application/vnd.ms-excel';\n\n  const binaryData = await this.helpers.prepareBinaryData(buffer, attachmentName, mimeType);\n\n  results.push({\n    json: { ...metadata, attachment_name: attachmentName, doc_type: 'xlsx_attachment' },\n    binary: { data: binaryData }\n  });\n}\n\nreturn results;"
+      },
+      "id": "ff66aa77-bb88-4cc9-dd00-112233445566",
+      "name": "Code: Decode XLSX Binary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4470,
+        1000
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const chunk = $('Code: Build Chunks').all();\nconst embeddings = $input.all();\n\nconst items = [];\nfor (let i = 0; i < embeddings.length; i++) {\n  const c = chunk[i]?.json || {};\n  const embedding = embeddings[i]?.json?.data?.[0]?.embedding;\n  if (!embedding) continue;\n  \n  const uuid = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(ch) {\n    const r = Math.random() * 16 | 0;\n    const v = ch === 'x' ? r : (r & 0x3 | 0x8);\n    return v.toString(16);\n  });\n\n  items.push({\n    json: {\n      qdrant_payload: {\n        points: [{\n          id: uuid,\n          vector: embedding,\n          payload: {\n            deal_id: c.deal_id,\n            company_name: c.company_name,\n            doc_type: c.doc_type || 'outbound_email',\n            sender_domain: 'clearwatersecurity.com',\n            attribution_confidence: 'high',\n            date_created: c.sent_at,\n            message_id: c.message_id,\n            chunk_index: c.chunk_index,\n            page_content: c.chunk_text\n          }\n        }]\n      },\n      deal_id: c.deal_id\n    }\n  });\n}\n\nif (items.length === 0) {\n  return [];\n}\nreturn items;"
+      },
+      "id": "e1f2a3b4-c5d6-4e7f-8a9b-0c1d2e3f4a5b",
+      "name": "Code: Build Qdrant Point",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4470,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/embeddings",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'text-embedding-3-small', input: $('Code: Build Attachment Chunks').first().json.chunk_text }) }}",
+        "options": {}
+      },
+      "id": "33cc44dd-55ee-4ff6-aa77-889900112233",
+      "name": "HTTP: Embed Attachment Chunk",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        5720,
+        850
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "0uPlAmGz2rZbF75R",
+          "name": "OpenAI API"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "binaryPropertyName": "data",
+        "options": {
+          "joinPages": true,
+          "keepSource": "json"
+        }
+      },
+      "id": "ccdd3344-5566-4778-8990-aabbccddeeff",
+      "name": "Extract from File (PDF)",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        4470,
+        550
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract text from PPTX attachment using adm-zip.\n// Decodes base64 -> Buffer -> AdmZip -> extracts slide XML -> strips tags.\nconst AdmZip = require('adm-zip');\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const data = item.json;\n  let base64Content = data.attachment_contentBytes || '';\n  let attachmentName = data.attachment_name || 'attachment.pptx';\n\n  const metadata = {};\n  for (const key of Object.keys(data)) {\n    if (key !== 'attachment_contentBytes') metadata[key] = data[key];\n  }\n\n  if (!base64Content) {\n    results.push({ json: { ...metadata, extracted_text: '[No PPTX content found]' } });\n    continue;\n  }\n\n  try {\n    const buffer = Buffer.from(base64Content, 'base64');\n    const zip = new AdmZip(buffer);\n    const entries = zip.getEntries();\n\n    const slideEntries = entries\n      .filter(e => /^ppt\\/slides\\/slide\\d+\\.xml$/i.test(e.entryName))\n      .sort((a, b) => {\n        const numA = parseInt(a.entryName.match(/slide(\\d+)/i)[1]);\n        const numB = parseInt(b.entryName.match(/slide(\\d+)/i)[1]);\n        return numA - numB;\n      });\n\n    let fullText = '';\n    for (const entry of slideEntries) {\n      const xml = entry.getData().toString('utf8');\n      const slideNum = entry.entryName.match(/slide(\\d+)/i)[1];\n      const text = xml\n        .replace(/<a:br[^/]*\\/>/gi, '\\n')\n        .replace(/<\\/a:p>/gi, '\\n')\n        .replace(/<[^>]+>/g, ' ')\n        .replace(/&amp;/g, '&')\n        .replace(/&lt;/g, '<')\n        .replace(/&gt;/g, '>')\n        .replace(/&quot;/g, '\"')\n        .replace(/&apos;/g, \"'\")\n        .replace(/&#\\d+;/g, '')\n        .replace(/ {2,}/g, ' ')\n        .replace(/\\n{3,}/g, '\\n\\n')\n        .trim();\n      if (text) {\n        fullText += '\\n--- Slide ' + slideNum + ' ---\\n' + text + '\\n';\n      }\n    }\n\n    if (!fullText.trim()) fullText = '[PPTX contained no extractable text]';\n    results.push({ json: { ...metadata, extracted_text: fullText.trim(), attachment_name: attachmentName } });\n  } catch (err) {\n    results.push({ json: { ...metadata, extracted_text: '[PPTX extraction error: ' + err.message + ']' } });\n  }\n}\n\nreturn results;"
+      },
+      "id": "cc33dd44-ee55-4ff6-aa77-889900112233",
+      "name": "Code: Extract PPTX",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4470,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Decode base64 PDF attachment and output as n8n binary for Extract from File (PDF) node.\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const data = item.json;\n  let base64Content = data.attachment_contentBytes || '';\n  let attachmentName = data.attachment_name || 'attachment.pdf';\n\n  const metadata = {};\n  for (const key of Object.keys(data)) {\n    if (key !== 'attachment_contentBytes') metadata[key] = data[key];\n  }\n\n  if (!base64Content) {\n    const skipMsg = 'PDF attachment \"' + attachmentName + '\" has empty contentBytes. message_id: ' + (metadata.message_id || 'unknown');\n    results.push({\n      json: { ...metadata, text: '[SKIPPED: ' + skipMsg + ']', extracted_text: '[SKIPPED: ' + skipMsg + ']', doc_type: 'pdf_attachment', _skipped: true }\n    });\n    continue;\n  }\n\n  const buffer = Buffer.from(base64Content, 'base64');\n  const binaryData = await this.helpers.prepareBinaryData(buffer, attachmentName, 'application/pdf');\n\n  results.push({\n    json: { ...metadata, attachment_name: attachmentName, doc_type: 'pdf_attachment' },\n    binary: { data: binaryData }\n  });\n}\n\nreturn results;"
+      },
+      "id": "bbcc2233-4455-4667-7889-90aabbccddee",
+      "name": "Code: Decode PDF Binary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4220,
+        550
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "function sq(s) { return s == null ? 'NULL' : \"'\" + String(s).replace(/'/g, \"''\") + \"'\"; }\n\nconst norm = $('Code: Normalize Outbound').first().json;\n\n// Try to get classification from either thread match or AI path\nlet deal_id, company_name, doc_type, confidence, classification_reasoning;\n\ntry {\n  const threadMatch = $('Code: Use Thread Match').first().json;\n  deal_id = threadMatch.deal_id;\n  company_name = threadMatch.company_name;\n  doc_type = threadMatch.doc_type || 'outbound_email';\n  confidence = threadMatch.confidence || 'high';\n  classification_reasoning = threadMatch.classification_reasoning || 'Thread match';\n} catch (e) {\n  try {\n    const aiResult = $('Code: Parse Classification').first().json;\n    deal_id = aiResult.deal_id;\n    company_name = aiResult.company_name;\n    doc_type = aiResult.doc_type || 'outbound_email';\n    confidence = aiResult.confidence || 'medium';\n    classification_reasoning = aiResult.classification_reasoning || 'AI classification';\n  } catch (e2) {\n    deal_id = 'outbound_unmatched';\n    company_name = 'Unknown';\n    doc_type = 'outbound_email';\n    confidence = 'low';\n    classification_reasoning = 'No classification available';\n  }\n}\n\nconst contextHeader = `[DEAL CONTEXT]\\nDeal: ${company_name} (ID: ${deal_id})\\nDocument Type: ${doc_type}\\nDate: ${norm.sent_at}\\nSource: austin.holland@clearwatersecurity.com (OUTBOUND)\\n[END CONTEXT]\\n\\n`;\n\nconst fullText = contextHeader + norm.body_text;\n\nconst chunkSize = 1800;\nconst chunkOverlap = 180;\nconst chunks = [];\nlet start = 0;\nwhile (start < fullText.length) {\n  const end = Math.min(start + chunkSize, fullText.length);\n  chunks.push(fullText.substring(start, end));\n  start = end - chunkOverlap;\n  if (end >= fullText.length) break;\n}\n\nconst insertSql = `INSERT INTO ingestion_log (message_id, deal_id, attribution_confidence, attribution_status, sender_email, sender_domain, subject, doc_type, chunk_count, qdrant_namespace, classification_reasoning, recipient_email, cc_emails)\\nVALUES (${sq(norm.message_id)}, ${sq(deal_id)}, ${sq(confidence)}, 'auto_confirmed', ${sq(norm.sender_email)}, 'clearwatersecurity.com', ${sq(norm.subject)}, ${sq(doc_type)}, ${chunks.length}, ${sq(deal_id)}, ${sq(classification_reasoning)}, ${sq(norm.to_emails)}, ${sq(norm.cc_emails)})\\nON CONFLICT (message_id) DO NOTHING`;\n\nconst items = chunks.map((chunk, i) => ({\n  json: {\n    deal_id,\n    company_name,\n    message_id: norm.message_id,\n    subject: norm.subject,\n    sent_at: norm.sent_at,\n    doc_type: doc_type || 'outbound_email',\n    chunk_text: chunk,\n    chunk_index: i,\n    total_chunks: chunks.length,\n    insert_sql: insertSql\n  }\n}));\n\nreturn items;"
+      },
+      "id": "b8c9d0e1-f2a3-4b4c-5d6e-7f8a9b0c1d2e",
+      "name": "Code: Build Chunks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3720,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 4,
+        "output": "={{ {'pptx_attachment':0,'csv_attachment':1,'xlsx_attachment':2,'document':3}.hasOwnProperty($json.doc_type) ? {'pptx_attachment':0,'csv_attachment':1,'xlsx_attachment':2,'document':3}[$json.doc_type] : 3 }}"
+      },
+      "id": "bb22cc33-dd44-4ee5-ff66-778899001122",
+      "name": "Route Attachment Type",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        4220,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract text from DOCX attachment using adm-zip.\n// Also passes through .eml files that arrive with pre-extracted text.\n// Decodes base64 -> Buffer -> AdmZip -> extracts document.xml -> strips tags.\nconst AdmZip = require('adm-zip');\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const data = item.json;\n\n  const metadata = {};\n  for (const key of Object.keys(data)) {\n    if (key !== 'attachment_contentBytes') metadata[key] = data[key];\n  }\n\n  // .eml files already have extracted_text from Split Attachments \u2014 pass through\n  if (data.is_eml && data.extracted_text) {\n    results.push({ json: { ...metadata } });\n    continue;\n  }\n\n  let base64Content = data.attachment_contentBytes || '';\n  let attachmentName = data.attachment_name || 'attachment.docx';\n\n  if (!base64Content) {\n    results.push({ json: { ...metadata, extracted_text: '[No DOCX content found]' } });\n    continue;\n  }\n\n  try {\n    const buffer = Buffer.from(base64Content, 'base64');\n    const zip = new AdmZip(buffer);\n    const docEntry = zip.getEntry('word/document.xml');\n    if (!docEntry) {\n      results.push({ json: { ...metadata, extracted_text: '[DOCX: no document.xml found]' } });\n      continue;\n    }\n    const xml = docEntry.getData().toString('utf8');\n    const text = xml\n      .replace(/<w:br[^/]*\\/>/gi, '\\n')\n      .replace(/<\\/w:p>/gi, '\\n')\n      .replace(/<[^>]+>/g, ' ')\n      .replace(/&amp;/g, '&')\n      .replace(/&lt;/g, '<')\n      .replace(/&gt;/g, '>')\n      .replace(/&quot;/g, '\"')\n      .replace(/&apos;/g, \"'\")\n      .replace(/&#\\d+;/g, '')\n      .replace(/ {2,}/g, ' ')\n      .replace(/\\n{3,}/g, '\\n\\n')\n      .trim();\n\n    if (!text) {\n      results.push({ json: { ...metadata, extracted_text: '[DOCX contained no extractable text]' } });\n    } else {\n      results.push({ json: { ...metadata, extracted_text: text, attachment_name: attachmentName } });\n    }\n  } catch (err) {\n    results.push({ json: { ...metadata, extracted_text: '[DOCX extraction error: ' + err.message + ']' } });\n  }\n}\n\nreturn results;"
+      },
+      "id": "aabb1122-3344-4556-6778-8990aabbccdd",
+      "name": "Code: Extract DOCX",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4470,
+        1150
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge extracted text from all attachment extraction paths into a single format.\n// Handles: PPTX (json.extracted_text), PDF (json.text from ReadPdf), CSV/XLSX (multi-row),\n// DOCX (json.extracted_text)\n\nfunction resolveMetadata() {\n  const metaKeys = ['message_id', 'doc_type', 'deal_id', 'company_name', 'subject',\n    'sent_at', 'attachment_name', 'to_emails', 'cc_emails'];\n  const decodeSources = ['Code: Decode XLSX Binary', 'Code: Decode CSV Binary', 'Code: Decode PDF Binary'];\n  for (const nodeName of decodeSources) {\n    try {\n      const srcData = $(nodeName).first().json;\n      if (srcData && srcData.message_id) {\n        const meta = {};\n        for (const k of metaKeys) {\n          if (srcData[k] !== undefined) meta[k] = srcData[k];\n        }\n        return meta;\n      }\n    } catch(e) { /* node didn't run on this path */ }\n  }\n  // Fallback: try Split Attachments\n  try {\n    const splitItems = $('Code: Split Attachments').all();\n    if (splitItems.length > 0) {\n      const srcData = splitItems[0].json;\n      const meta = {};\n      for (const k of metaKeys) {\n        if (srcData[k] !== undefined) meta[k] = srcData[k];\n      }\n      return meta;\n    }\n  } catch(e) {}\n  return {};\n}\n\nconst items = $input.all();\nconst hasMetadata = items.some(item => item.json.message_id);\nconst isMultiRowNoMeta = items.length > 1 && !hasMetadata;\n\nif (isMultiRowNoMeta) {\n  // CSV/XLSX case: aggregate all rows into one text blob\n  const metadata = resolveMetadata();\n  const allKeys = new Set();\n  for (const item of items) {\n    for (const k of Object.keys(item.json)) {\n      if (k !== 'attachment_contentBytes') allKeys.add(k);\n    }\n  }\n  const headers = Array.from(allKeys);\n  const lines = [headers.join(' | ')];\n  for (const item of items) {\n    const vals = headers.map(h => String(item.json[h] || ''));\n    lines.push(vals.join(' | '));\n  }\n  const extractedText = lines.join('\\n');\n  return [{ json: { ...metadata, extracted_text: extractedText } }];\n}\n\n// Single-item cases\nconst results = [];\nfor (const item of items) {\n  const data = item.json;\n  let text = data.extracted_text || data.text || '';\n  if (data._skipped) {\n    results.push({ json: { ...data, extracted_text: text } });\n    continue;\n  }\n  if (!text && typeof data === 'object') {\n    // Maybe spreadsheet single-row: concatenate all fields\n    const vals = Object.entries(data)\n      .filter(([k]) => !['attachment_contentBytes','binary'].includes(k))\n      .map(([k,v]) => k + ': ' + String(v));\n    text = vals.join('\\n');\n  }\n  results.push({ json: { ...data, extracted_text: text || '[No text extracted]' } });\n}\n\nreturn results;"
+      },
+      "id": "eeff5566-7788-4990-aabb-ccddeeff0011",
+      "name": "Code: Merge Extracted Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4970,
+        850
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.dedup_sql }}",
+        "options": {}
+      },
+      "id": "d4e5f6a7-b8c9-4d0e-1f2a-3b4c5d6e7f8a",
+      "name": "Postgres: Check Duplicate",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1220,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "WwO5ZGy91Fw5lSFo",
+          "name": "Clearwater Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const chunk = $('Code: Build Attachment Chunks').all();\nconst embeddings = $input.all();\n\nconst items = [];\nfor (let i = 0; i < embeddings.length; i++) {\n  const c = chunk[i]?.json || {};\n  const embedding = embeddings[i]?.json?.data?.[0]?.embedding;\n  if (!embedding) continue;\n  \n  const uuid = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(ch) {\n    const r = Math.random() * 16 | 0;\n    const v = ch === 'x' ? r : (r & 0x3 | 0x8);\n    return v.toString(16);\n  });\n\n  items.push({\n    json: {\n      qdrant_payload: {\n        points: [{\n          id: uuid,\n          vector: embedding,\n          payload: {\n            deal_id: c.deal_id,\n            company_name: c.company_name,\n            doc_type: c.doc_type || 'outbound_email',\n            sender_domain: 'clearwatersecurity.com',\n            attribution_confidence: 'high',\n            date_created: c.sent_at,\n            message_id: c.message_id,\n            chunk_index: c.chunk_index,\n            page_content: c.chunk_text\n          }\n        }]\n      },\n      deal_id: c.deal_id\n    }\n  });\n}\n\nif (items.length === 0) {\n  return [];\n}\nreturn items;"
+      },
+      "id": "44dd55ee-66ff-4aa7-bb88-990011223344",
+      "name": "Code: Build Attachment Qdrant Point",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5970,
+        850
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "function stripHtml(html) {\n  if (!html) return '';\n  let text = html;\n  text = text.replace(/<style[^>]*>[\\s\\S]*?<\\/style>/gi, '');\n  text = text.replace(/<script[^>]*>[\\s\\S]*?<\\/script>/gi, '');\n  text = text.replace(/<br\\s*\\/?>/gi, '\\n');\n  text = text.replace(/<\\/(p|div|tr|li|h[1-6])>/gi, '\\n');\n  text = text.replace(/<[^>]+>/g, '');\n  text = text.replace(/&nbsp;/g, ' ');\n  text = text.replace(/&amp;/g, '&');\n  text = text.replace(/&lt;/g, '<');\n  text = text.replace(/&gt;/g, '>');\n  text = text.replace(/&quot;/g, '\"');\n  text = text.replace(/&#39;/g, \"'\");\n  text = text.replace(/\\n{3,}/g, '\\n\\n');\n  return text.trim();\n}\n\nfunction extractEmails(recipients) {\n  if (!recipients) return [];\n  if (typeof recipients === 'string') {\n    const matches = recipients.match(/[\\w.+-]+@[\\w.-]+\\.[a-zA-Z]{2,}/g);\n    return matches || [];\n  }\n  if (Array.isArray(recipients)) {\n    return recipients.map(r => {\n      if (typeof r === 'string') return r;\n      if (r.emailAddress) return r.emailAddress.address || r.emailAddress;\n      if (r.address) return r.address;\n      if (r.email) return r.email;\n      return '';\n    }).filter(e => e);\n  }\n  return [];\n}\n\nconst raw = $input.first().json;\nconst input = raw.body || raw;\nconst emailBody = input.body || input.bodyContent || input.body_content || '';\nconst bodyText = stripHtml(typeof emailBody === 'string' ? emailBody : JSON.stringify(emailBody));\n\nconst toEmails = extractEmails(input.toRecipients || input.to);\nconst ccEmails = extractEmails(input.ccRecipients || input.cc);\n\nconst recipientDomains = [...new Set(\n  [...toEmails, ...ccEmails]\n    .map(e => e.split('@')[1]?.toLowerCase())\n    .filter(d => d && d !== 'clearwatersecurity.com')\n)];\n\nconst messageId = input.internetMessageId || input.messageId || \n  `outbound_${(input.conversationId || Date.now())}_${Date.now()}`;\n\n// Capture attachments array from PA payload\nconst attachments = Array.isArray(input.attachments) ? input.attachments : [];\n\nreturn [{\n  json: {\n    message_id: messageId,\n    outlookMessageId: input.outlookMessageId || '',\n    subject: input.subject || '(no subject)',\n    body_text: bodyText,\n    to_emails: toEmails.join(', '),\n    cc_emails: ccEmails.join(', '),\n    recipient_domains: recipientDomains,\n    sent_at: input.sentDateTime || input.sent_at || new Date().toISOString(),\n    sender_email: 'austin.holland@clearwatersecurity.com',\n    sender_domain: 'clearwatersecurity.com',\n    has_attachments: input.hasAttachments || attachments.length > 0,\n    attachments: attachments\n  }\n}];"
+      },
+      "id": "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+      "name": "Code: Normalize Outbound",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "csv",
+        "binaryPropertyName": "data",
+        "options": {
+          "keepSource": "json"
+        }
+      },
+      "id": "ee55ff66-aa77-4bb8-cc99-001122334455",
+      "name": "Extract from File (CSV)",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        4720,
+        850
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Decode base64 CSV attachment and output as n8n binary for Extract from File node.\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const data = item.json;\n  let base64Content = data.attachment_contentBytes || '';\n  let attachmentName = data.attachment_name || 'attachment.csv';\n\n  const metadata = {};\n  for (const key of Object.keys(data)) {\n    if (key !== 'attachment_contentBytes') metadata[key] = data[key];\n  }\n\n  if (!base64Content) {\n    results.push({ json: { ...metadata, extracted_text: '[No CSV content found]', _skipped: true } });\n    continue;\n  }\n\n  const buffer = Buffer.from(base64Content, 'base64');\n  const binaryData = await this.helpers.prepareBinaryData(buffer, attachmentName, 'text/csv');\n\n  results.push({\n    json: { ...metadata, attachment_name: attachmentName, doc_type: 'csv_attachment' },\n    binary: { data: binaryData }\n  });\n}\n\nreturn results;"
+      },
+      "id": "dd44ee55-ff66-4aa7-bb88-990011223344",
+      "name": "Code: Decode CSV Binary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4470,
+        850
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "function sq(s) { return s == null ? 'NULL' : \"'\" + String(s).replace(/'/g, \"''\") + \"'\"; }\n\nconst d = $input.first().json;\nreturn [{ json: { ...d, dedup_sql: `SELECT COUNT(*) as cnt FROM ingestion_log WHERE message_id = ${sq(d.message_id)}` } }];"
+      },
+      "id": "c3d4e5f6-a7b8-4c9d-0e1f-2a3b4c5d6e7f",
+      "name": "Code: Check Duplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        970,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": ""
+          },
+          "conditions": [
+            {
+              "id": "is-pdf-check",
+              "leftValue": "={{ $json.doc_type }}",
+              "rightValue": "pdf_attachment",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "ddee4455-6677-4889-9900-aabbccddeeff",
+      "name": "IF: Is PDF",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3970,
+        650
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ (() => { const subj = ($('Code: Normalize Outbound').first().json.subject || '').replace(/^(Re:|Fwd:|FW:|RE:|Fw:)\\s*/gi, '').replace(/'/g, \"''\").trim(); return \"SELECT deal_id, company_name FROM ingestion_log WHERE LOWER(REGEXP_REPLACE(subject, '^(Re:|Fwd:|FW:|RE:|Fw:)\\\\s*', '', 'gi')) = LOWER('\" + subj + \"') AND deal_id != 'outbound_unmatched' AND deal_id IS NOT NULL ORDER BY ingested_at DESC LIMIT 1\"; })() }}",
+        "options": {}
+      },
+      "id": "tm-pg-thread-match",
+      "name": "Postgres: Thread Match",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1720,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "WwO5ZGy91Fw5lSFo",
+          "name": "Clearwater Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": ""
+          },
+          "conditions": [
+            {
+              "id": "thread-match-check",
+              "leftValue": "={{ $json.deal_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "tm-if-thread-matched",
+      "name": "IF: Thread Matched",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1970,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Thread match found \u2014 use deal_id from ingestion_log, skip AI classification\nconst norm = $('Code: Normalize Outbound').first().json;\nconst match = $('Postgres: Thread Match').first().json;\n\nreturn [{\n  json: {\n    ...norm,\n    deal_id: match.deal_id,\n    company_name: match.company_name,\n    doc_type: 'outbound_email',\n    confidence: 'high',\n    attribution_confidence: 'high',\n    classification_reasoning: 'Thread match: subject matched existing ingestion_log entry for deal ' + match.deal_id,\n    entity_type: 'deal',\n    match_method: 'thread_match'\n  }\n}];"
+      },
+      "id": "tm-code-use-thread",
+      "name": "Code: Use Thread Match",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2220,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT deal_id, company_name, salesforce_opp_name, sender_domains FROM deals WHERE status = 'active'",
+        "options": {}
+      },
+      "id": "tm-pg-active-deals",
+      "name": "Postgres: Get Active Deals",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2220,
+        475
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "WwO5ZGy91Fw5lSFo",
+          "name": "Clearwater Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT deal_id, doc_type, subject, sender_domain, classification_feedback, doc_type_override, deal_id_override FROM ingestion_log WHERE feedback_status = 'incorrect' ORDER BY feedback_at DESC LIMIT 20",
+        "options": {}
+      },
+      "id": "tm-pg-corrections",
+      "name": "Postgres: Get Recent Corrections",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2470,
+        475
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "WwO5ZGy91Fw5lSFo",
+          "name": "Clearwater Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build Claude Sonnet classification prompt for outbound email\nconst norm = $('Code: Normalize Outbound').first().json;\nconst subject = norm.subject || '(no subject)';\nconst toEmails = norm.to_emails || '';\nconst ccEmails = norm.cc_emails || '';\nconst recipientDomains = (norm.recipient_domains || []).join(', ');\n\n// Strip quoted reply content before classifying\nlet bodyText = norm.body_text || '';\nconst separators = [\n  /\\n---+\\s*Original Message\\s*---+[\\s\\S]*/i,\n  /\\nFrom:.*?\\nSent:.*?\\nTo:[\\s\\S]*/i,\n  /\\nOn .+ wrote:[\\s\\S]*/i,\n  /\\n_{5,}[\\s\\S]*/,\n  /\\n>.*$/gm\n];\nfor (const sep of separators) {\n  bodyText = bodyText.replace(sep, '');\n}\nbodyText = bodyText.trim().slice(0, 2000);\n\n// Build deal roster\nlet dealRoster = '';\ntry {\n  const deals = $('Postgres: Get Active Deals').all();\n  if (deals && deals.length > 0) {\n    const rows = deals.map(d => d.json).filter(d => d.deal_id);\n    dealRoster = '\\n\\nACTIVE DEAL ROSTER (match outbound email to one of these):\\n' +\n      rows.map(d => `- ${d.deal_id}: ${d.company_name}${d.salesforce_opp_name ? ' (' + d.salesforce_opp_name + ')' : ''} [domains: ${(d.sender_domains || []).join(', ')}]`).join('\\n');\n  }\n} catch (e) {}\n\n// Build corrections section\nlet correctionsSection = '';\ntry {\n  const correctionRows = $('Postgres: Get Recent Corrections').all();\n  if (correctionRows && correctionRows.length > 0) {\n    const examples = correctionRows\n      .map(r => r.json)\n      .filter(r => r.classification_feedback || r.doc_type_override || r.deal_id_override)\n      .map(r => {\n        const parts = [];\n        parts.push('Email with subject \"' + (r.subject || '(no subject)') + '\"');\n        parts.push('was classified as ' + r.doc_type + ' for deal ' + r.deal_id + '.');\n        if (r.doc_type_override && r.doc_type_override !== r.doc_type) {\n          parts.push('Austin corrected doc_type to \"' + r.doc_type_override + '\".');\n        }\n        if (r.deal_id_override && r.deal_id_override !== r.deal_id) {\n          parts.push('Austin corrected deal to \"' + r.deal_id_override + '\".');\n        }\n        if (r.classification_feedback) {\n          parts.push('Feedback: \"' + r.classification_feedback + '\"');\n        }\n        return '- ' + parts.join(' ');\n      });\n    if (examples.length > 0) {\n      correctionsSection = '\\n\\nPAST CORRECTIONS (learn from these \u2014 avoid repeating these mistakes):\\n' + examples.join('\\n');\n    }\n  }\n} catch (e) {}\n\nconst prompt = `You are a deal attribution classifier for Clearwater Security & Compliance. You are classifying an OUTBOUND email sent by Austin Holland (austin.holland@clearwatersecurity.com).\n\nReturn ONLY a JSON object (no markdown, no code fences) with these exact fields:\n{\n  \"deal_id\": \"<matching deal_id from roster or 'outbound_unmatched'>\",\n  \"company_name\": \"<company name or Unknown>\",\n  \"doc_type\": \"<outbound_email|clearwater_proposal|noise>\",\n  \"confidence\": \"<high|medium|low>\",\n  \"reasoning\": \"<one sentence>\",\n  \"entity_type\": \"<deal|knowledge_base|noise>\"\n}\n\nCLASSIFICATION RULES:\n\nRULE 1 - Deal Attribution:\nThis is an OUTBOUND email FROM Austin. Match the deal by looking at:\n1. Recipient email domains \u2014 match against the deal roster's sender_domains\n2. Company name mentioned in the subject line \u2014 match against deal roster company names\n3. Context clues in the email body referencing a specific prospect/company\nIf multiple deals could match, pick the most likely one. If no match, use deal_id \"outbound_unmatched\".\n\nRULE 2 - doc_type:\n- \"outbound_email\" \u2014 DEFAULT for all regular outbound emails (follow-ups, introductions, scheduling, recaps, etc.)\n- \"clearwater_proposal\" \u2014 ONLY when the PRIMARY content of this email IS a proposal, approach document, SOW, or pricing document. NOT for replies on a proposal thread. NOT for emails that merely mention or reference a proposal. The email body itself must contain or be the proposal content.\n- \"noise\" \u2014 see Rule 4\n\nRULE 3 - Internal Clearwater domains:\nclearwatersecurity.com, clearwatercompliance.com, redspin.com are ALL internal Clearwater domains.\nIf ALL recipients (To + CC) are internal Clearwater domains AND no deal company is mentioned in the subject line, this is internal communication.\n\nRULE 4 - Noise detection (set entity_type to \"noise\" and doc_type to \"noise\"):\n- Calendar acceptances/declines/tentative responses (subject starts with \"Accepted:\", \"Declined:\", \"Tentative:\")\n- Read receipts (subject contains \"Read:\" or \"read receipt\")\n- Auto-replies (subject starts with \"Automatic reply:\" or \"Out of Office\")\n- Delivery status notifications\n- Empty or near-empty emails (body < 20 chars after stripping)\n${dealRoster}${correctionsSection}\n\nOUTBOUND EMAIL TO CLASSIFY:\nTo: ${toEmails}\nCC: ${ccEmails}\nRecipient Domains: ${recipientDomains}\nSubject: ${subject}\n\nBody (first 2000 chars):\n${bodyText}`;\n\nconst requestBody = JSON.stringify({\n  model: 'claude-sonnet-4-6',\n  max_tokens: 512,\n  messages: [{ role: 'user', content: prompt }]\n});\n\nreturn [{ json: { classify_request_body: requestBody } }];\n"
+      },
+      "id": "tm-code-build-classify",
+      "name": "Code: Build Classify Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2720,
+        475
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "anthropicApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.classify_request_body }}",
+        "options": {}
+      },
+      "id": "tm-http-classify",
+      "name": "HTTP: Classify Outbound",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        2970,
+        475
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "anthropicApi": {
+          "id": "6NnFWUY71nO8HiT2",
+          "name": "Anthropic account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Anthropic classification response for outbound email\nconst norm = $('Code: Normalize Outbound').first().json;\nconst response = $input.first().json;\nconst rawText = response.text || response.content?.[0]?.text || '{}';\n\nlet classification;\ntry {\n  const cleaned = rawText.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n  classification = JSON.parse(cleaned);\n} catch (e) {\n  classification = {\n    deal_id: 'outbound_unmatched',\n    company_name: 'Unknown',\n    doc_type: 'outbound_email',\n    confidence: 'low',\n    reasoning: 'Parse error: ' + e.message,\n    entity_type: 'deal'\n  };\n}\n\nreturn [{\n  json: {\n    ...norm,\n    deal_id: classification.deal_id || 'outbound_unmatched',\n    company_name: classification.company_name || 'Unknown',\n    doc_type: classification.doc_type || 'outbound_email',\n    confidence: classification.confidence || 'medium',\n    attribution_confidence: classification.confidence || 'medium',\n    classification_reasoning: classification.reasoning || '',\n    entity_type: classification.entity_type || 'deal',\n    match_method: 'ai_classification'\n  }\n}];"
+      },
+      "id": "tm-code-parse-classify",
+      "name": "Code: Parse Classification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3220,
+        475
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": ""
+          },
+          "conditions": [
+            {
+              "id": "noise-check",
+              "leftValue": "={{ $json.entity_type }}",
+              "rightValue": "noise",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "tm-if-not-noise",
+      "name": "IF: Not Noise",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3470,
+        475
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build outputs_log INSERT for outbound emails\n// Lets the Ghostwriter see Austin's real sent emails for calibration\nconst data = $input.first().json;\nconst dealId = data.deal_id || 'outbound_unmatched';\nconst docType = (data.doc_type || '').toLowerCase();\n\nif (dealId === 'outbound_unmatched' || docType === 'noise') {\n  return [{ json: { ...data, skip_outputs_log: true } }];\n}\n\nconst toField = data.to_emails || data.recipient_email || '';\nfunction extractExternalRecipient(toStr) {\n  const addresses = toStr.split(/[;,]/).map(s => s.trim()).filter(Boolean);\n  for (const addr of addresses) {\n    const match = addr.match(/<([^>]+)>/) || addr.match(/([^\\s@<>]+@[^\\s@<>,;]+)/);\n    if (match) {\n      const email = match[1].toLowerCase();\n      if (!email.includes('clearwatersecurity.com') && !email.includes('clearwatercompliance.com') && !email.includes('redspin.com')) {\n        return email;\n      }\n    }\n  }\n  return null;\n}\n\nconst externalRecipient = extractExternalRecipient(toField);\nif (!externalRecipient) {\n  return [{ json: { ...data, skip_outputs_log: true } }];\n}\n\nfunction sq(s) { return s == null ? 'NULL' : \"'\" + String(s).replace(/'/g, \"''\") + \"'\"; }\n\nconst query = `INSERT INTO outputs_log (deal_id, output_type, recipient_email, subject, body, generated_at, sent, sent_at)\nVALUES (${sq(dealId)}, 'austin_sent_email', ${sq(externalRecipient)}, ${sq(data.subject)}, ${sq((data.body_text || '').slice(0, 5000))}, NOW(), true, NOW())\nON CONFLICT DO NOTHING`;\n\nreturn [{ json: { ...data, outputs_log_query: query, skip_outputs_log: false } }];\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "ol-build-01",
+      "name": "Code: Build Outbound Output Log",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "outbound-log-check",
+              "leftValue": "={{ $json.skip_outputs_log }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ol-if-01",
+      "name": "IF: Log to Outputs?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.outputs_log_query }}",
+        "options": {}
+      },
+      "id": "ol-pg-01",
+      "name": "Postgres: Log Outbound to Outputs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2600,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "clearwater-postgres",
+          "name": "Clearwater Postgres"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook: Outbound Email": {
+      "main": [
+        [
+          {
+            "node": "Code: Normalize Outbound",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Normalize Outbound": {
+      "main": [
+        [
+          {
+            "node": "Code: Check Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Check Duplicate": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Check Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres: Check Duplicate": {
+      "main": [
+        [
+          {
+            "node": "IF: Not Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Not Duplicate": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Thread Match",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Postgres: Thread Match": {
+      "main": [
+        [
+          {
+            "node": "IF: Thread Matched",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Thread Matched": {
+      "main": [
+        [
+          {
+            "node": "Code: Use Thread Match",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Postgres: Get Active Deals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Use Thread Match": {
+      "main": [
+        [
+          {
+            "node": "Code: Build Chunks",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Code: Split Attachments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres: Get Active Deals": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Get Recent Corrections",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres: Get Recent Corrections": {
+      "main": [
+        [
+          {
+            "node": "Code: Build Classify Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Build Classify Request": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Classify Outbound",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Classify Outbound": {
+      "main": [
+        [
+          {
+            "node": "Code: Parse Classification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Parse Classification": {
+      "main": [
+        [
+          {
+            "node": "IF: Not Noise",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Not Noise": {
+      "main": [
+        [
+          {
+            "node": "Code: Build Chunks",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Code: Split Attachments",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Code: Build Chunks": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Log Ingestion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres: Log Ingestion": {
+      "main": [
+        [
+          {
+            "node": "Code: Build Outbound Output Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Embed Chunk": {
+      "main": [
+        [
+          {
+            "node": "Code: Build Qdrant Point",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Build Qdrant Point": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Qdrant Upsert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Split Attachments": {
+      "main": [
+        [
+          {
+            "node": "IF: Is PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Is PDF": {
+      "main": [
+        [
+          {
+            "node": "Code: Decode PDF Binary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Route Attachment Type",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Decode PDF Binary": {
+      "main": [
+        [
+          {
+            "node": "Extract from File (PDF)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract from File (PDF)": {
+      "main": [
+        [
+          {
+            "node": "Code: Merge Extracted Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Attachment Type": {
+      "main": [
+        [
+          {
+            "node": "Code: Extract PPTX",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code: Decode CSV Binary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code: Decode XLSX Binary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code: Extract DOCX",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Extract PPTX": {
+      "main": [
+        [
+          {
+            "node": "Code: Merge Extracted Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Decode CSV Binary": {
+      "main": [
+        [
+          {
+            "node": "Extract from File (CSV)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract from File (CSV)": {
+      "main": [
+        [
+          {
+            "node": "Code: Merge Extracted Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Decode XLSX Binary": {
+      "main": [
+        [
+          {
+            "node": "Extract from File (XLSX)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract from File (XLSX)": {
+      "main": [
+        [
+          {
+            "node": "Code: Merge Extracted Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Extract DOCX": {
+      "main": [
+        [
+          {
+            "node": "Code: Merge Extracted Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Merge Extracted Text": {
+      "main": [
+        [
+          {
+            "node": "Code: Build Attachment Chunks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Build Attachment Chunks": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Log Attachment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres: Log Attachment": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Embed Attachment Chunk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Embed Attachment Chunk": {
+      "main": [
+        [
+          {
+            "node": "Code: Build Attachment Qdrant Point",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Build Attachment Qdrant Point": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Qdrant Upsert Attachment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Build Outbound Output Log": {
+      "main": [
+        [
+          {
+            "node": "IF: Log to Outputs?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Log to Outputs?": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Log Outbound to Outputs",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "staticData": null,
+  "meta": null,
+  "pinData": null,
+  "versionId": "a67eff48-9d1c-4bd6-91e2-a07fbf1e30fb",
+  "activeVersionId": "a67eff48-9d1c-4bd6-91e2-a07fbf1e30fb",
+  "versionCounter": 42,
+  "triggerCount": 1,
+  "shared": [
+    {
+      "updatedAt": "2026-03-11T02:02:45.745Z",
+      "createdAt": "2026-03-11T02:02:45.745Z",
+      "role": "workflow:owner",
+      "workflowId": "5wsaszM2mUti64h6",
+      "projectId": "AyFYj8ev1hBER3zO",
+      "project": {
+        "updatedAt": "2026-02-26T09:07:37.733Z",
+        "createdAt": "2026-02-26T07:53:31.019Z",
+        "id": "AyFYj8ev1hBER3zO",
+        "name": "Randall raustinholland@gmail.com <raustinholland@gmail.com>",
+        "type": "personal",
+        "icon": null,
+        "description": null,
+        "creatorId": "8a968d0b-280d-4856-b867-bed874846716"
+      }
+    }
+  ],
+  "tags": [],
+  "activeVersion": {
+    "updatedAt": "2026-03-11T06:14:50.348Z",
+    "createdAt": "2026-03-11T06:14:50.348Z",
+    "versionId": "a67eff48-9d1c-4bd6-91e2-a07fbf1e30fb",
+    "workflowId": "5wsaszM2mUti64h6",
+    "nodes": [
+      {
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "={{ $input.first().json.insert_sql }}",
+          "options": {}
+        },
+        "id": "c9d0e1f2-a3b4-4c5d-6e7f-8a9b0c1d2e3f",
+        "name": "Postgres: Log Ingestion",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.5,
+        "position": [
+          3970,
+          300
+        ],
+        "credentials": {
+          "postgres": {
+            "id": "WwO5ZGy91Fw5lSFo",
+            "name": "Clearwater Postgres"
+          }
+        }
+      },
+      {
+        "parameters": {
+          "method": "PUT",
+          "url": "=http://qdrant:6333/collections/deals/points",
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify($json.qdrant_payload) }}",
+          "options": {}
+        },
+        "id": "55ee66ff-77aa-4bb8-cc99-001122334455",
+        "name": "HTTP: Qdrant Upsert Attachment",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          6220,
+          850
+        ],
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "operation": "xlsx",
+          "binaryPropertyName": "data",
+          "options": {
+            "keepSource": "json"
+          }
+        },
+        "id": "11223344-5566-4778-8990-aabbccddeeff",
+        "name": "Extract from File (XLSX)",
+        "type": "n8n-nodes-base.extractFromFile",
+        "typeVersion": 1,
+        "position": [
+          4720,
+          1000
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": ""
+            },
+            "conditions": [
+              {
+                "id": "dup-check",
+                "leftValue": "={{ $json.cnt }}",
+                "rightValue": "0",
+                "operator": {
+                  "type": "number",
+                  "operation": "equals"
+                }
+              }
+            ],
+            "combinator": "and"
+          }
+        },
+        "id": "e5f6a7b8-c9d0-4e1f-2a3b-4c5d6e7f8a9b",
+        "name": "IF: Not Duplicate",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          1470,
+          300
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Split attachments from the normalized outbound email.\n// For each processable attachment, output one item with deal context.\n// If no processable attachments, output empty array (stops this branch).\nconst norm = $('Code: Normalize Outbound').first().json;\n\n// Get deal info from whichever classification path ran\nlet deal_id, company_name;\ntry {\n  const threadMatch = $('Code: Use Thread Match').first().json;\n  deal_id = threadMatch.deal_id;\n  company_name = threadMatch.company_name;\n} catch (e) {\n  try {\n    const aiResult = $('Code: Parse Classification').first().json;\n    deal_id = aiResult.deal_id;\n    company_name = aiResult.company_name;\n  } catch (e2) {\n    deal_id = 'outbound_unmatched';\n    company_name = 'Unknown';\n  }\n}\n\nconst attachments = norm.attachments || [];\n\nconst extMap = {\n  '.pdf': 'pdf_attachment',\n  '.pptx': 'pptx_attachment',\n  '.ppt': 'pptx_attachment',\n  '.xlsx': 'xlsx_attachment',\n  '.xls': 'xlsx_attachment',\n  '.csv': 'csv_attachment',\n  '.docx': 'document',\n  '.doc': 'document',\n  '.eml': 'email_thread'\n};\n\nconst results = [];\nfor (const att of attachments) {\n  if (!att || typeof att !== 'object') continue;\n  const name = (att.name || att.Name || '').trim();\n  if (!name) continue;\n  const nameLower = name.toLowerCase();\n  const contentType = (att.contentType || att.ContentType || '').toLowerCase();\n  const contentBytes = att.contentBytes || att.ContentBytes || '';\n  if (!contentBytes) continue;\n\n  if (nameLower.endsWith('.eml') || contentType === 'message/rfc822') {\n    const raw = Buffer.from(contentBytes, 'base64').toString('utf-8');\n    const blankLineIdx = raw.indexOf('\\n\\n');\n    let bodyText = blankLineIdx >= 0 ? raw.substring(blankLineIdx + 2) : raw;\n    bodyText = bodyText.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();\n    if (!bodyText || bodyText.length < 20) continue;\n\n    results.push({\n      json: {\n        attachment_name: name,\n        attachment_contentBytes: contentBytes,\n        attachment_contentType: contentType || 'message/rfc822',\n        doc_type: 'email_thread',\n        deal_id,\n        company_name,\n        message_id: norm.message_id,\n        subject: norm.subject,\n        sent_at: norm.sent_at,\n        to_emails: norm.to_emails,\n        cc_emails: norm.cc_emails,\n        extracted_text: bodyText,\n        is_eml: true\n      }\n    });\n    continue;\n  }\n\n  const ext = Object.keys(extMap).find(e => nameLower.endsWith(e));\n  if (!ext) continue;\n\n  results.push({\n    json: {\n      attachment_name: name,\n      attachment_contentBytes: contentBytes,\n      attachment_contentType: contentType,\n      doc_type: extMap[ext],\n      deal_id,\n      company_name,\n      message_id: norm.message_id,\n      subject: norm.subject,\n      sent_at: norm.sent_at,\n      to_emails: norm.to_emails,\n      cc_emails: norm.cc_emails\n    }\n  });\n}\n\nif (results.length === 0) {\n  return [];\n}\n\nreturn results;"
+        },
+        "id": "aa11bb22-cc33-4dd4-ee55-ff6677889900",
+        "name": "Code: Split Attachments",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          3720,
+          650
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Build chunks from extracted attachment text, create ingestion_log entry.\n// Uses attachment-specific message_id: {original_message_id}_att_{filename}\nfunction sq(s) { return s == null ? 'NULL' : \"'\" + String(s).replace(/'/g, \"''\") + \"'\"; }\n\nconst data = $input.first().json;\nconst deal_id = data.deal_id || 'outbound_unmatched';\nconst company_name = data.company_name || 'Unknown';\nconst doc_type = data.doc_type || 'pdf_attachment';\nconst attachmentName = data.attachment_name || 'attachment';\n\n// Create unique message_id for this attachment\nconst attSlug = attachmentName.replace(/[^a-zA-Z0-9]/g, '_').substring(0, 40);\nconst attMessageId = data.message_id + '_att_' + attSlug;\n\nconst text = data.extracted_text || data.text || '';\nif (!text || text.startsWith('[SKIPPED') || text.startsWith('[No ')) {\n  // Nothing to chunk \u2014 skip\n  return [];\n}\n\nconst contextHeader = `[DEAL CONTEXT]\\nDeal: ${company_name} (ID: ${deal_id})\\nDocument Type: ${doc_type}\\nDate: ${data.sent_at}\\nSource: austin.holland@clearwatersecurity.com (OUTBOUND ATTACHMENT)\\nAttachment: ${attachmentName}\\n[END CONTEXT]\\n\\n`;\n\nconst fullText = contextHeader + text;\n\nconst chunkSize = 1800;\nconst chunkOverlap = 180;\nconst chunks = [];\nlet start = 0;\nwhile (start < fullText.length) {\n  const end = Math.min(start + chunkSize, fullText.length);\n  chunks.push(fullText.substring(start, end));\n  start = end - chunkOverlap;\n  if (end >= fullText.length) break;\n}\n\nconst insertSql = `INSERT INTO ingestion_log (message_id, deal_id, attribution_confidence, attribution_status, sender_email, sender_domain, subject, doc_type, chunk_count, qdrant_namespace, classification_reasoning, recipient_email, cc_emails)\\nVALUES (${sq(attMessageId)}, ${sq(deal_id)}, 'high', 'auto_confirmed', 'austin.holland@clearwatersecurity.com', 'clearwatersecurity.com', ${sq(data.subject + ' [' + attachmentName + ']')}, ${sq(doc_type)}, ${chunks.length}, ${sq(deal_id)}, 'Outbound attachment from Austin - auto-attributed by recipient domain', ${sq(data.to_emails)}, ${sq(data.cc_emails)})\\nON CONFLICT (message_id) DO NOTHING`;\n\nreturn chunks.map((chunk, i) => ({\n  json: {\n    deal_id,\n    company_name,\n    message_id: attMessageId,\n    subject: data.subject + ' [' + attachmentName + ']',\n    sent_at: data.sent_at,\n    doc_type,\n    attachment_name: attachmentName,\n    chunk_text: chunk,\n    chunk_index: i,\n    total_chunks: chunks.length,\n    insert_sql: insertSql\n  }\n}));"
+        },
+        "id": "11aa22bb-33cc-4dd4-ee55-ff6677889900",
+        "name": "Code: Build Attachment Chunks",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          5220,
+          850
+        ]
+      },
+      {
+        "parameters": {
+          "method": "PUT",
+          "url": "=http://qdrant:6333/collections/deals/points",
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify($json.qdrant_payload) }}",
+          "options": {}
+        },
+        "id": "f2a3b4c5-d6e7-4f8a-9b0c-1d2e3f4a5b6c",
+        "name": "HTTP: Qdrant Upsert",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          4720,
+          300
+        ],
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "outbound-email-ingest",
+          "responseMode": "onReceived",
+          "options": {}
+        },
+        "id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+        "name": "Webhook: Outbound Email",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2,
+        "position": [
+          250,
+          300
+        ],
+        "webhookId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+      },
+      {
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "={{ $input.first().json.insert_sql }}",
+          "options": {}
+        },
+        "id": "22bb33cc-44dd-4ee5-ff66-778899001122",
+        "name": "Postgres: Log Attachment",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.5,
+        "position": [
+          5470,
+          850
+        ],
+        "credentials": {
+          "postgres": {
+            "id": "WwO5ZGy91Fw5lSFo",
+            "name": "Clearwater Postgres"
+          }
+        }
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "https://api.openai.com/v1/embeddings",
+          "authentication": "predefinedCredentialType",
+          "nodeCredentialType": "openAiApi",
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ model: 'text-embedding-3-small', input: $('Code: Build Chunks').first().json.chunk_text }) }}",
+          "options": {}
+        },
+        "id": "d0e1f2a3-b4c5-4d6e-7f8a-9b0c1d2e3f4a",
+        "name": "HTTP: Embed Chunk",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          4220,
+          300
+        ],
+        "credentials": {
+          "openAiApi": {
+            "id": "0uPlAmGz2rZbF75R",
+            "name": "OpenAI API"
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "jsCode": "// Decode base64 XLSX attachment and output as n8n binary for Extract from File node.\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const data = item.json;\n  let base64Content = data.attachment_contentBytes || '';\n  let attachmentName = data.attachment_name || 'attachment.xlsx';\n\n  const metadata = {};\n  for (const key of Object.keys(data)) {\n    if (key !== 'attachment_contentBytes') metadata[key] = data[key];\n  }\n\n  if (!base64Content) {\n    results.push({ json: { ...metadata, extracted_text: '[No XLSX content found]', _skipped: true } });\n    continue;\n  }\n\n  const buffer = Buffer.from(base64Content, 'base64');\n  const ext = attachmentName.toLowerCase().split('.').pop();\n  let mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';\n  if (ext === 'xls') mimeType = 'application/vnd.ms-excel';\n\n  const binaryData = await this.helpers.prepareBinaryData(buffer, attachmentName, mimeType);\n\n  results.push({\n    json: { ...metadata, attachment_name: attachmentName, doc_type: 'xlsx_attachment' },\n    binary: { data: binaryData }\n  });\n}\n\nreturn results;"
+        },
+        "id": "ff66aa77-bb88-4cc9-dd00-112233445566",
+        "name": "Code: Decode XLSX Binary",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          4470,
+          1000
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "const chunk = $('Code: Build Chunks').all();\nconst embeddings = $input.all();\n\nconst items = [];\nfor (let i = 0; i < embeddings.length; i++) {\n  const c = chunk[i]?.json || {};\n  const embedding = embeddings[i]?.json?.data?.[0]?.embedding;\n  if (!embedding) continue;\n  \n  const uuid = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(ch) {\n    const r = Math.random() * 16 | 0;\n    const v = ch === 'x' ? r : (r & 0x3 | 0x8);\n    return v.toString(16);\n  });\n\n  items.push({\n    json: {\n      qdrant_payload: {\n        points: [{\n          id: uuid,\n          vector: embedding,\n          payload: {\n            deal_id: c.deal_id,\n            company_name: c.company_name,\n            doc_type: c.doc_type || 'outbound_email',\n            sender_domain: 'clearwatersecurity.com',\n            attribution_confidence: 'high',\n            date_created: c.sent_at,\n            message_id: c.message_id,\n            chunk_index: c.chunk_index,\n            page_content: c.chunk_text\n          }\n        }]\n      },\n      deal_id: c.deal_id\n    }\n  });\n}\n\nif (items.length === 0) {\n  return [];\n}\nreturn items;"
+        },
+        "id": "e1f2a3b4-c5d6-4e7f-8a9b-0c1d2e3f4a5b",
+        "name": "Code: Build Qdrant Point",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          4470,
+          300
+        ]
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "https://api.openai.com/v1/embeddings",
+          "authentication": "predefinedCredentialType",
+          "nodeCredentialType": "openAiApi",
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ model: 'text-embedding-3-small', input: $('Code: Build Attachment Chunks').first().json.chunk_text }) }}",
+          "options": {}
+        },
+        "id": "33cc44dd-55ee-4ff6-aa77-889900112233",
+        "name": "HTTP: Embed Attachment Chunk",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          5720,
+          850
+        ],
+        "credentials": {
+          "openAiApi": {
+            "id": "0uPlAmGz2rZbF75R",
+            "name": "OpenAI API"
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "operation": "pdf",
+          "binaryPropertyName": "data",
+          "options": {
+            "joinPages": true,
+            "keepSource": "json"
+          }
+        },
+        "id": "ccdd3344-5566-4778-8990-aabbccddeeff",
+        "name": "Extract from File (PDF)",
+        "type": "n8n-nodes-base.extractFromFile",
+        "typeVersion": 1,
+        "position": [
+          4470,
+          550
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Extract text from PPTX attachment using adm-zip.\n// Decodes base64 -> Buffer -> AdmZip -> extracts slide XML -> strips tags.\nconst AdmZip = require('adm-zip');\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const data = item.json;\n  let base64Content = data.attachment_contentBytes || '';\n  let attachmentName = data.attachment_name || 'attachment.pptx';\n\n  const metadata = {};\n  for (const key of Object.keys(data)) {\n    if (key !== 'attachment_contentBytes') metadata[key] = data[key];\n  }\n\n  if (!base64Content) {\n    results.push({ json: { ...metadata, extracted_text: '[No PPTX content found]' } });\n    continue;\n  }\n\n  try {\n    const buffer = Buffer.from(base64Content, 'base64');\n    const zip = new AdmZip(buffer);\n    const entries = zip.getEntries();\n\n    const slideEntries = entries\n      .filter(e => /^ppt\\/slides\\/slide\\d+\\.xml$/i.test(e.entryName))\n      .sort((a, b) => {\n        const numA = parseInt(a.entryName.match(/slide(\\d+)/i)[1]);\n        const numB = parseInt(b.entryName.match(/slide(\\d+)/i)[1]);\n        return numA - numB;\n      });\n\n    let fullText = '';\n    for (const entry of slideEntries) {\n      const xml = entry.getData().toString('utf8');\n      const slideNum = entry.entryName.match(/slide(\\d+)/i)[1];\n      const text = xml\n        .replace(/<a:br[^/]*\\/>/gi, '\\n')\n        .replace(/<\\/a:p>/gi, '\\n')\n        .replace(/<[^>]+>/g, ' ')\n        .replace(/&amp;/g, '&')\n        .replace(/&lt;/g, '<')\n        .replace(/&gt;/g, '>')\n        .replace(/&quot;/g, '\"')\n        .replace(/&apos;/g, \"'\")\n        .replace(/&#\\d+;/g, '')\n        .replace(/ {2,}/g, ' ')\n        .replace(/\\n{3,}/g, '\\n\\n')\n        .trim();\n      if (text) {\n        fullText += '\\n--- Slide ' + slideNum + ' ---\\n' + text + '\\n';\n      }\n    }\n\n    if (!fullText.trim()) fullText = '[PPTX contained no extractable text]';\n    results.push({ json: { ...metadata, extracted_text: fullText.trim(), attachment_name: attachmentName } });\n  } catch (err) {\n    results.push({ json: { ...metadata, extracted_text: '[PPTX extraction error: ' + err.message + ']' } });\n  }\n}\n\nreturn results;"
+        },
+        "id": "cc33dd44-ee55-4ff6-aa77-889900112233",
+        "name": "Code: Extract PPTX",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          4470,
+          700
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Decode base64 PDF attachment and output as n8n binary for Extract from File (PDF) node.\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const data = item.json;\n  let base64Content = data.attachment_contentBytes || '';\n  let attachmentName = data.attachment_name || 'attachment.pdf';\n\n  const metadata = {};\n  for (const key of Object.keys(data)) {\n    if (key !== 'attachment_contentBytes') metadata[key] = data[key];\n  }\n\n  if (!base64Content) {\n    const skipMsg = 'PDF attachment \"' + attachmentName + '\" has empty contentBytes. message_id: ' + (metadata.message_id || 'unknown');\n    results.push({\n      json: { ...metadata, text: '[SKIPPED: ' + skipMsg + ']', extracted_text: '[SKIPPED: ' + skipMsg + ']', doc_type: 'pdf_attachment', _skipped: true }\n    });\n    continue;\n  }\n\n  const buffer = Buffer.from(base64Content, 'base64');\n  const binaryData = await this.helpers.prepareBinaryData(buffer, attachmentName, 'application/pdf');\n\n  results.push({\n    json: { ...metadata, attachment_name: attachmentName, doc_type: 'pdf_attachment' },\n    binary: { data: binaryData }\n  });\n}\n\nreturn results;"
+        },
+        "id": "bbcc2233-4455-4667-7889-90aabbccddee",
+        "name": "Code: Decode PDF Binary",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          4220,
+          550
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "function sq(s) { return s == null ? 'NULL' : \"'\" + String(s).replace(/'/g, \"''\") + \"'\"; }\n\nconst norm = $('Code: Normalize Outbound').first().json;\n\n// Try to get classification from either thread match or AI path\nlet deal_id, company_name, doc_type, confidence, classification_reasoning;\n\ntry {\n  const threadMatch = $('Code: Use Thread Match').first().json;\n  deal_id = threadMatch.deal_id;\n  company_name = threadMatch.company_name;\n  doc_type = threadMatch.doc_type || 'outbound_email';\n  confidence = threadMatch.confidence || 'high';\n  classification_reasoning = threadMatch.classification_reasoning || 'Thread match';\n} catch (e) {\n  try {\n    const aiResult = $('Code: Parse Classification').first().json;\n    deal_id = aiResult.deal_id;\n    company_name = aiResult.company_name;\n    doc_type = aiResult.doc_type || 'outbound_email';\n    confidence = aiResult.confidence || 'medium';\n    classification_reasoning = aiResult.classification_reasoning || 'AI classification';\n  } catch (e2) {\n    deal_id = 'outbound_unmatched';\n    company_name = 'Unknown';\n    doc_type = 'outbound_email';\n    confidence = 'low';\n    classification_reasoning = 'No classification available';\n  }\n}\n\nconst contextHeader = `[DEAL CONTEXT]\\nDeal: ${company_name} (ID: ${deal_id})\\nDocument Type: ${doc_type}\\nDate: ${norm.sent_at}\\nSource: austin.holland@clearwatersecurity.com (OUTBOUND)\\n[END CONTEXT]\\n\\n`;\n\nconst fullText = contextHeader + norm.body_text;\n\nconst chunkSize = 1800;\nconst chunkOverlap = 180;\nconst chunks = [];\nlet start = 0;\nwhile (start < fullText.length) {\n  const end = Math.min(start + chunkSize, fullText.length);\n  chunks.push(fullText.substring(start, end));\n  start = end - chunkOverlap;\n  if (end >= fullText.length) break;\n}\n\nconst insertSql = `INSERT INTO ingestion_log (message_id, deal_id, attribution_confidence, attribution_status, sender_email, sender_domain, subject, doc_type, chunk_count, qdrant_namespace, classification_reasoning, recipient_email, cc_emails)\\nVALUES (${sq(norm.message_id)}, ${sq(deal_id)}, ${sq(confidence)}, 'auto_confirmed', ${sq(norm.sender_email)}, 'clearwatersecurity.com', ${sq(norm.subject)}, ${sq(doc_type)}, ${chunks.length}, ${sq(deal_id)}, ${sq(classification_reasoning)}, ${sq(norm.to_emails)}, ${sq(norm.cc_emails)})\\nON CONFLICT (message_id) DO NOTHING`;\n\nconst items = chunks.map((chunk, i) => ({\n  json: {\n    deal_id,\n    company_name,\n    message_id: norm.message_id,\n    subject: norm.subject,\n    sent_at: norm.sent_at,\n    doc_type: doc_type || 'outbound_email',\n    chunk_text: chunk,\n    chunk_index: i,\n    total_chunks: chunks.length,\n    insert_sql: insertSql\n  }\n}));\n\nreturn items;"
+        },
+        "id": "b8c9d0e1-f2a3-4b4c-5d6e-7f8a9b0c1d2e",
+        "name": "Code: Build Chunks",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          3720,
+          300
+        ]
+      },
+      {
+        "parameters": {
+          "mode": "expression",
+          "numberOutputs": 4,
+          "output": "={{ {'pptx_attachment':0,'csv_attachment':1,'xlsx_attachment':2,'document':3}.hasOwnProperty($json.doc_type) ? {'pptx_attachment':0,'csv_attachment':1,'xlsx_attachment':2,'document':3}[$json.doc_type] : 3 }}"
+        },
+        "id": "bb22cc33-dd44-4ee5-ff66-778899001122",
+        "name": "Route Attachment Type",
+        "type": "n8n-nodes-base.switch",
+        "typeVersion": 3.2,
+        "position": [
+          4220,
+          800
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Extract text from DOCX attachment using adm-zip.\n// Also passes through .eml files that arrive with pre-extracted text.\n// Decodes base64 -> Buffer -> AdmZip -> extracts document.xml -> strips tags.\nconst AdmZip = require('adm-zip');\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const data = item.json;\n\n  const metadata = {};\n  for (const key of Object.keys(data)) {\n    if (key !== 'attachment_contentBytes') metadata[key] = data[key];\n  }\n\n  // .eml files already have extracted_text from Split Attachments \u2014 pass through\n  if (data.is_eml && data.extracted_text) {\n    results.push({ json: { ...metadata } });\n    continue;\n  }\n\n  let base64Content = data.attachment_contentBytes || '';\n  let attachmentName = data.attachment_name || 'attachment.docx';\n\n  if (!base64Content) {\n    results.push({ json: { ...metadata, extracted_text: '[No DOCX content found]' } });\n    continue;\n  }\n\n  try {\n    const buffer = Buffer.from(base64Content, 'base64');\n    const zip = new AdmZip(buffer);\n    const docEntry = zip.getEntry('word/document.xml');\n    if (!docEntry) {\n      results.push({ json: { ...metadata, extracted_text: '[DOCX: no document.xml found]' } });\n      continue;\n    }\n    const xml = docEntry.getData().toString('utf8');\n    const text = xml\n      .replace(/<w:br[^/]*\\/>/gi, '\\n')\n      .replace(/<\\/w:p>/gi, '\\n')\n      .replace(/<[^>]+>/g, ' ')\n      .replace(/&amp;/g, '&')\n      .replace(/&lt;/g, '<')\n      .replace(/&gt;/g, '>')\n      .replace(/&quot;/g, '\"')\n      .replace(/&apos;/g, \"'\")\n      .replace(/&#\\d+;/g, '')\n      .replace(/ {2,}/g, ' ')\n      .replace(/\\n{3,}/g, '\\n\\n')\n      .trim();\n\n    if (!text) {\n      results.push({ json: { ...metadata, extracted_text: '[DOCX contained no extractable text]' } });\n    } else {\n      results.push({ json: { ...metadata, extracted_text: text, attachment_name: attachmentName } });\n    }\n  } catch (err) {\n    results.push({ json: { ...metadata, extracted_text: '[DOCX extraction error: ' + err.message + ']' } });\n  }\n}\n\nreturn results;"
+        },
+        "id": "aabb1122-3344-4556-6778-8990aabbccdd",
+        "name": "Code: Extract DOCX",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          4470,
+          1150
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Merge extracted text from all attachment extraction paths into a single format.\n// Handles: PPTX (json.extracted_text), PDF (json.text from ReadPdf), CSV/XLSX (multi-row),\n// DOCX (json.extracted_text)\n\nfunction resolveMetadata() {\n  const metaKeys = ['message_id', 'doc_type', 'deal_id', 'company_name', 'subject',\n    'sent_at', 'attachment_name', 'to_emails', 'cc_emails'];\n  const decodeSources = ['Code: Decode XLSX Binary', 'Code: Decode CSV Binary', 'Code: Decode PDF Binary'];\n  for (const nodeName of decodeSources) {\n    try {\n      const srcData = $(nodeName).first().json;\n      if (srcData && srcData.message_id) {\n        const meta = {};\n        for (const k of metaKeys) {\n          if (srcData[k] !== undefined) meta[k] = srcData[k];\n        }\n        return meta;\n      }\n    } catch(e) { /* node didn't run on this path */ }\n  }\n  // Fallback: try Split Attachments\n  try {\n    const splitItems = $('Code: Split Attachments').all();\n    if (splitItems.length > 0) {\n      const srcData = splitItems[0].json;\n      const meta = {};\n      for (const k of metaKeys) {\n        if (srcData[k] !== undefined) meta[k] = srcData[k];\n      }\n      return meta;\n    }\n  } catch(e) {}\n  return {};\n}\n\nconst items = $input.all();\nconst hasMetadata = items.some(item => item.json.message_id);\nconst isMultiRowNoMeta = items.length > 1 && !hasMetadata;\n\nif (isMultiRowNoMeta) {\n  // CSV/XLSX case: aggregate all rows into one text blob\n  const metadata = resolveMetadata();\n  const allKeys = new Set();\n  for (const item of items) {\n    for (const k of Object.keys(item.json)) {\n      if (k !== 'attachment_contentBytes') allKeys.add(k);\n    }\n  }\n  const headers = Array.from(allKeys);\n  const lines = [headers.join(' | ')];\n  for (const item of items) {\n    const vals = headers.map(h => String(item.json[h] || ''));\n    lines.push(vals.join(' | '));\n  }\n  const extractedText = lines.join('\\n');\n  return [{ json: { ...metadata, extracted_text: extractedText } }];\n}\n\n// Single-item cases\nconst results = [];\nfor (const item of items) {\n  const data = item.json;\n  let text = data.extracted_text || data.text || '';\n  if (data._skipped) {\n    results.push({ json: { ...data, extracted_text: text } });\n    continue;\n  }\n  if (!text && typeof data === 'object') {\n    // Maybe spreadsheet single-row: concatenate all fields\n    const vals = Object.entries(data)\n      .filter(([k]) => !['attachment_contentBytes','binary'].includes(k))\n      .map(([k,v]) => k + ': ' + String(v));\n    text = vals.join('\\n');\n  }\n  results.push({ json: { ...data, extracted_text: text || '[No text extracted]' } });\n}\n\nreturn results;"
+        },
+        "id": "eeff5566-7788-4990-aabb-ccddeeff0011",
+        "name": "Code: Merge Extracted Text",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          4970,
+          850
+        ]
+      },
+      {
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "={{ $json.dedup_sql }}",
+          "options": {}
+        },
+        "id": "d4e5f6a7-b8c9-4d0e-1f2a-3b4c5d6e7f8a",
+        "name": "Postgres: Check Duplicate",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.5,
+        "position": [
+          1220,
+          300
+        ],
+        "credentials": {
+          "postgres": {
+            "id": "WwO5ZGy91Fw5lSFo",
+            "name": "Clearwater Postgres"
+          }
+        }
+      },
+      {
+        "parameters": {
+          "jsCode": "const chunk = $('Code: Build Attachment Chunks').all();\nconst embeddings = $input.all();\n\nconst items = [];\nfor (let i = 0; i < embeddings.length; i++) {\n  const c = chunk[i]?.json || {};\n  const embedding = embeddings[i]?.json?.data?.[0]?.embedding;\n  if (!embedding) continue;\n  \n  const uuid = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(ch) {\n    const r = Math.random() * 16 | 0;\n    const v = ch === 'x' ? r : (r & 0x3 | 0x8);\n    return v.toString(16);\n  });\n\n  items.push({\n    json: {\n      qdrant_payload: {\n        points: [{\n          id: uuid,\n          vector: embedding,\n          payload: {\n            deal_id: c.deal_id,\n            company_name: c.company_name,\n            doc_type: c.doc_type || 'outbound_email',\n            sender_domain: 'clearwatersecurity.com',\n            attribution_confidence: 'high',\n            date_created: c.sent_at,\n            message_id: c.message_id,\n            chunk_index: c.chunk_index,\n            page_content: c.chunk_text\n          }\n        }]\n      },\n      deal_id: c.deal_id\n    }\n  });\n}\n\nif (items.length === 0) {\n  return [];\n}\nreturn items;"
+        },
+        "id": "44dd55ee-66ff-4aa7-bb88-990011223344",
+        "name": "Code: Build Attachment Qdrant Point",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          5970,
+          850
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "function stripHtml(html) {\n  if (!html) return '';\n  let text = html;\n  text = text.replace(/<style[^>]*>[\\s\\S]*?<\\/style>/gi, '');\n  text = text.replace(/<script[^>]*>[\\s\\S]*?<\\/script>/gi, '');\n  text = text.replace(/<br\\s*\\/?>/gi, '\\n');\n  text = text.replace(/<\\/(p|div|tr|li|h[1-6])>/gi, '\\n');\n  text = text.replace(/<[^>]+>/g, '');\n  text = text.replace(/&nbsp;/g, ' ');\n  text = text.replace(/&amp;/g, '&');\n  text = text.replace(/&lt;/g, '<');\n  text = text.replace(/&gt;/g, '>');\n  text = text.replace(/&quot;/g, '\"');\n  text = text.replace(/&#39;/g, \"'\");\n  text = text.replace(/\\n{3,}/g, '\\n\\n');\n  return text.trim();\n}\n\nfunction extractEmails(recipients) {\n  if (!recipients) return [];\n  if (typeof recipients === 'string') {\n    const matches = recipients.match(/[\\w.+-]+@[\\w.-]+\\.[a-zA-Z]{2,}/g);\n    return matches || [];\n  }\n  if (Array.isArray(recipients)) {\n    return recipients.map(r => {\n      if (typeof r === 'string') return r;\n      if (r.emailAddress) return r.emailAddress.address || r.emailAddress;\n      if (r.address) return r.address;\n      if (r.email) return r.email;\n      return '';\n    }).filter(e => e);\n  }\n  return [];\n}\n\nconst raw = $input.first().json;\nconst input = raw.body || raw;\nconst emailBody = input.body || input.bodyContent || input.body_content || '';\nconst bodyText = stripHtml(typeof emailBody === 'string' ? emailBody : JSON.stringify(emailBody));\n\nconst toEmails = extractEmails(input.toRecipients || input.to);\nconst ccEmails = extractEmails(input.ccRecipients || input.cc);\n\nconst recipientDomains = [...new Set(\n  [...toEmails, ...ccEmails]\n    .map(e => e.split('@')[1]?.toLowerCase())\n    .filter(d => d && d !== 'clearwatersecurity.com')\n)];\n\nconst messageId = input.internetMessageId || input.messageId || \n  `outbound_${(input.conversationId || Date.now())}_${Date.now()}`;\n\n// Capture attachments array from PA payload\nconst attachments = Array.isArray(input.attachments) ? input.attachments : [];\n\nreturn [{\n  json: {\n    message_id: messageId,\n    outlookMessageId: input.outlookMessageId || '',\n    subject: input.subject || '(no subject)',\n    body_text: bodyText,\n    to_emails: toEmails.join(', '),\n    cc_emails: ccEmails.join(', '),\n    recipient_domains: recipientDomains,\n    sent_at: input.sentDateTime || input.sent_at || new Date().toISOString(),\n    sender_email: 'austin.holland@clearwatersecurity.com',\n    sender_domain: 'clearwatersecurity.com',\n    has_attachments: input.hasAttachments || attachments.length > 0,\n    attachments: attachments\n  }\n}];"
+        },
+        "id": "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+        "name": "Code: Normalize Outbound",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          500,
+          300
+        ]
+      },
+      {
+        "parameters": {
+          "operation": "csv",
+          "binaryPropertyName": "data",
+          "options": {
+            "keepSource": "json"
+          }
+        },
+        "id": "ee55ff66-aa77-4bb8-cc99-001122334455",
+        "name": "Extract from File (CSV)",
+        "type": "n8n-nodes-base.extractFromFile",
+        "typeVersion": 1,
+        "position": [
+          4720,
+          850
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Decode base64 CSV attachment and output as n8n binary for Extract from File node.\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const data = item.json;\n  let base64Content = data.attachment_contentBytes || '';\n  let attachmentName = data.attachment_name || 'attachment.csv';\n\n  const metadata = {};\n  for (const key of Object.keys(data)) {\n    if (key !== 'attachment_contentBytes') metadata[key] = data[key];\n  }\n\n  if (!base64Content) {\n    results.push({ json: { ...metadata, extracted_text: '[No CSV content found]', _skipped: true } });\n    continue;\n  }\n\n  const buffer = Buffer.from(base64Content, 'base64');\n  const binaryData = await this.helpers.prepareBinaryData(buffer, attachmentName, 'text/csv');\n\n  results.push({\n    json: { ...metadata, attachment_name: attachmentName, doc_type: 'csv_attachment' },\n    binary: { data: binaryData }\n  });\n}\n\nreturn results;"
+        },
+        "id": "dd44ee55-ff66-4aa7-bb88-990011223344",
+        "name": "Code: Decode CSV Binary",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          4470,
+          850
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "function sq(s) { return s == null ? 'NULL' : \"'\" + String(s).replace(/'/g, \"''\") + \"'\"; }\n\nconst d = $input.first().json;\nreturn [{ json: { ...d, dedup_sql: `SELECT COUNT(*) as cnt FROM ingestion_log WHERE message_id = ${sq(d.message_id)}` } }];"
+        },
+        "id": "c3d4e5f6-a7b8-4c9d-0e1f-2a3b4c5d6e7f",
+        "name": "Code: Check Duplicate",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          970,
+          300
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": ""
+            },
+            "conditions": [
+              {
+                "id": "is-pdf-check",
+                "leftValue": "={{ $json.doc_type }}",
+                "rightValue": "pdf_attachment",
+                "operator": {
+                  "type": "string",
+                  "operation": "equals"
+                }
+              }
+            ],
+            "combinator": "and"
+          }
+        },
+        "id": "ddee4455-6677-4889-9900-aabbccddeeff",
+        "name": "IF: Is PDF",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          3970,
+          650
+        ]
+      },
+      {
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "={{ (() => { const subj = ($('Code: Normalize Outbound').first().json.subject || '').replace(/^(Re:|Fwd:|FW:|RE:|Fw:)\\s*/gi, '').replace(/'/g, \"''\").trim(); return \"SELECT deal_id, company_name FROM ingestion_log WHERE LOWER(REGEXP_REPLACE(subject, '^(Re:|Fwd:|FW:|RE:|Fw:)\\\\s*', '', 'gi')) = LOWER('\" + subj + \"') AND deal_id != 'outbound_unmatched' AND deal_id IS NOT NULL ORDER BY ingested_at DESC LIMIT 1\"; })() }}",
+          "options": {}
+        },
+        "id": "tm-pg-thread-match",
+        "name": "Postgres: Thread Match",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.5,
+        "position": [
+          1720,
+          300
+        ],
+        "credentials": {
+          "postgres": {
+            "id": "WwO5ZGy91Fw5lSFo",
+            "name": "Clearwater Postgres"
+          }
+        }
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": ""
+            },
+            "conditions": [
+              {
+                "id": "thread-match-check",
+                "leftValue": "={{ $json.deal_id }}",
+                "rightValue": "",
+                "operator": {
+                  "type": "string",
+                  "operation": "notEmpty",
+                  "singleValue": true
+                }
+              }
+            ],
+            "combinator": "and"
+          }
+        },
+        "id": "tm-if-thread-matched",
+        "name": "IF: Thread Matched",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          1970,
+          300
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Thread match found \u2014 use deal_id from ingestion_log, skip AI classification\nconst norm = $('Code: Normalize Outbound').first().json;\nconst match = $('Postgres: Thread Match').first().json;\n\nreturn [{\n  json: {\n    ...norm,\n    deal_id: match.deal_id,\n    company_name: match.company_name,\n    doc_type: 'outbound_email',\n    confidence: 'high',\n    attribution_confidence: 'high',\n    classification_reasoning: 'Thread match: subject matched existing ingestion_log entry for deal ' + match.deal_id,\n    entity_type: 'deal',\n    match_method: 'thread_match'\n  }\n}];"
+        },
+        "id": "tm-code-use-thread",
+        "name": "Code: Use Thread Match",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          2220,
+          200
+        ]
+      },
+      {
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "SELECT deal_id, company_name, salesforce_opp_name, sender_domains FROM deals WHERE status = 'active'",
+          "options": {}
+        },
+        "id": "tm-pg-active-deals",
+        "name": "Postgres: Get Active Deals",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.5,
+        "position": [
+          2220,
+          475
+        ],
+        "credentials": {
+          "postgres": {
+            "id": "WwO5ZGy91Fw5lSFo",
+            "name": "Clearwater Postgres"
+          }
+        }
+      },
+      {
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "SELECT deal_id, doc_type, subject, sender_domain, classification_feedback, doc_type_override, deal_id_override FROM ingestion_log WHERE feedback_status = 'incorrect' ORDER BY feedback_at DESC LIMIT 20",
+          "options": {}
+        },
+        "id": "tm-pg-corrections",
+        "name": "Postgres: Get Recent Corrections",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.5,
+        "position": [
+          2470,
+          475
+        ],
+        "credentials": {
+          "postgres": {
+            "id": "WwO5ZGy91Fw5lSFo",
+            "name": "Clearwater Postgres"
+          }
+        }
+      },
+      {
+        "parameters": {
+          "jsCode": "// Build Claude Sonnet classification prompt for outbound email\nconst norm = $('Code: Normalize Outbound').first().json;\nconst subject = norm.subject || '(no subject)';\nconst toEmails = norm.to_emails || '';\nconst ccEmails = norm.cc_emails || '';\nconst recipientDomains = (norm.recipient_domains || []).join(', ');\n\n// Strip quoted reply content before classifying\nlet bodyText = norm.body_text || '';\nconst separators = [\n  /\\n---+\\s*Original Message\\s*---+[\\s\\S]*/i,\n  /\\nFrom:.*?\\nSent:.*?\\nTo:[\\s\\S]*/i,\n  /\\nOn .+ wrote:[\\s\\S]*/i,\n  /\\n_{5,}[\\s\\S]*/,\n  /\\n>.*$/gm\n];\nfor (const sep of separators) {\n  bodyText = bodyText.replace(sep, '');\n}\nbodyText = bodyText.trim().slice(0, 2000);\n\n// Build deal roster\nlet dealRoster = '';\ntry {\n  const deals = $('Postgres: Get Active Deals').all();\n  if (deals && deals.length > 0) {\n    const rows = deals.map(d => d.json).filter(d => d.deal_id);\n    dealRoster = '\\n\\nACTIVE DEAL ROSTER (match outbound email to one of these):\\n' +\n      rows.map(d => `- ${d.deal_id}: ${d.company_name}${d.salesforce_opp_name ? ' (' + d.salesforce_opp_name + ')' : ''} [domains: ${(d.sender_domains || []).join(', ')}]`).join('\\n');\n  }\n} catch (e) {}\n\n// Build corrections section\nlet correctionsSection = '';\ntry {\n  const correctionRows = $('Postgres: Get Recent Corrections').all();\n  if (correctionRows && correctionRows.length > 0) {\n    const examples = correctionRows\n      .map(r => r.json)\n      .filter(r => r.classification_feedback || r.doc_type_override || r.deal_id_override)\n      .map(r => {\n        const parts = [];\n        parts.push('Email with subject \"' + (r.subject || '(no subject)') + '\"');\n        parts.push('was classified as ' + r.doc_type + ' for deal ' + r.deal_id + '.');\n        if (r.doc_type_override && r.doc_type_override !== r.doc_type) {\n          parts.push('Austin corrected doc_type to \"' + r.doc_type_override + '\".');\n        }\n        if (r.deal_id_override && r.deal_id_override !== r.deal_id) {\n          parts.push('Austin corrected deal to \"' + r.deal_id_override + '\".');\n        }\n        if (r.classification_feedback) {\n          parts.push('Feedback: \"' + r.classification_feedback + '\"');\n        }\n        return '- ' + parts.join(' ');\n      });\n    if (examples.length > 0) {\n      correctionsSection = '\\n\\nPAST CORRECTIONS (learn from these \u2014 avoid repeating these mistakes):\\n' + examples.join('\\n');\n    }\n  }\n} catch (e) {}\n\nconst prompt = `You are a deal attribution classifier for Clearwater Security & Compliance. You are classifying an OUTBOUND email sent by Austin Holland (austin.holland@clearwatersecurity.com).\n\nReturn ONLY a JSON object (no markdown, no code fences) with these exact fields:\n{\n  \"deal_id\": \"<matching deal_id from roster or 'outbound_unmatched'>\",\n  \"company_name\": \"<company name or Unknown>\",\n  \"doc_type\": \"<outbound_email|clearwater_proposal|noise>\",\n  \"confidence\": \"<high|medium|low>\",\n  \"reasoning\": \"<one sentence>\",\n  \"entity_type\": \"<deal|knowledge_base|noise>\"\n}\n\nCLASSIFICATION RULES:\n\nRULE 1 - Deal Attribution:\nThis is an OUTBOUND email FROM Austin. Match the deal by looking at:\n1. Recipient email domains \u2014 match against the deal roster's sender_domains\n2. Company name mentioned in the subject line \u2014 match against deal roster company names\n3. Context clues in the email body referencing a specific prospect/company\nIf multiple deals could match, pick the most likely one. If no match, use deal_id \"outbound_unmatched\".\n\nRULE 2 - doc_type:\n- \"outbound_email\" \u2014 DEFAULT for all regular outbound emails (follow-ups, introductions, scheduling, recaps, etc.)\n- \"clearwater_proposal\" \u2014 ONLY when the PRIMARY content of this email IS a proposal, approach document, SOW, or pricing document. NOT for replies on a proposal thread. NOT for emails that merely mention or reference a proposal. The email body itself must contain or be the proposal content.\n- \"noise\" \u2014 see Rule 4\n\nRULE 3 - Internal Clearwater domains:\nclearwatersecurity.com, clearwatercompliance.com, redspin.com are ALL internal Clearwater domains.\nIf ALL recipients (To + CC) are internal Clearwater domains AND no deal company is mentioned in the subject line, this is internal communication.\n\nRULE 4 - Noise detection (set entity_type to \"noise\" and doc_type to \"noise\"):\n- Calendar acceptances/declines/tentative responses (subject starts with \"Accepted:\", \"Declined:\", \"Tentative:\")\n- Read receipts (subject contains \"Read:\" or \"read receipt\")\n- Auto-replies (subject starts with \"Automatic reply:\" or \"Out of Office\")\n- Delivery status notifications\n- Empty or near-empty emails (body < 20 chars after stripping)\n${dealRoster}${correctionsSection}\n\nOUTBOUND EMAIL TO CLASSIFY:\nTo: ${toEmails}\nCC: ${ccEmails}\nRecipient Domains: ${recipientDomains}\nSubject: ${subject}\n\nBody (first 2000 chars):\n${bodyText}`;\n\nconst requestBody = JSON.stringify({\n  model: 'claude-sonnet-4-6',\n  max_tokens: 512,\n  messages: [{ role: 'user', content: prompt }]\n});\n\nreturn [{ json: { classify_request_body: requestBody } }];\n"
+        },
+        "id": "tm-code-build-classify",
+        "name": "Code: Build Classify Request",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          2720,
+          475
+        ]
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "https://api.anthropic.com/v1/messages",
+          "authentication": "predefinedCredentialType",
+          "nodeCredentialType": "anthropicApi",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "name": "content-type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "sendBody": true,
+          "contentType": "raw",
+          "rawContentType": "application/json",
+          "body": "={{ $json.classify_request_body }}",
+          "options": {}
+        },
+        "id": "tm-http-classify",
+        "name": "HTTP: Classify Outbound",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4,
+        "position": [
+          2970,
+          475
+        ],
+        "retryOnFail": true,
+        "maxTries": 2,
+        "waitBetweenTries": 5000,
+        "credentials": {
+          "anthropicApi": {
+            "id": "6NnFWUY71nO8HiT2",
+            "name": "Anthropic account"
+          }
+        }
+      },
+      {
+        "parameters": {
+          "jsCode": "// Parse Anthropic classification response for outbound email\nconst norm = $('Code: Normalize Outbound').first().json;\nconst response = $input.first().json;\nconst rawText = response.text || response.content?.[0]?.text || '{}';\n\nlet classification;\ntry {\n  const cleaned = rawText.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n  classification = JSON.parse(cleaned);\n} catch (e) {\n  classification = {\n    deal_id: 'outbound_unmatched',\n    company_name: 'Unknown',\n    doc_type: 'outbound_email',\n    confidence: 'low',\n    reasoning: 'Parse error: ' + e.message,\n    entity_type: 'deal'\n  };\n}\n\nreturn [{\n  json: {\n    ...norm,\n    deal_id: classification.deal_id || 'outbound_unmatched',\n    company_name: classification.company_name || 'Unknown',\n    doc_type: classification.doc_type || 'outbound_email',\n    confidence: classification.confidence || 'medium',\n    attribution_confidence: classification.confidence || 'medium',\n    classification_reasoning: classification.reasoning || '',\n    entity_type: classification.entity_type || 'deal',\n    match_method: 'ai_classification'\n  }\n}];"
+        },
+        "id": "tm-code-parse-classify",
+        "name": "Code: Parse Classification",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          3220,
+          475
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": ""
+            },
+            "conditions": [
+              {
+                "id": "noise-check",
+                "leftValue": "={{ $json.entity_type }}",
+                "rightValue": "noise",
+                "operator": {
+                  "type": "string",
+                  "operation": "notEquals"
+                }
+              }
+            ],
+            "combinator": "and"
+          }
+        },
+        "id": "tm-if-not-noise",
+        "name": "IF: Not Noise",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          3470,
+          475
+        ]
+      }
+    ],
+    "connections": {
+      "Webhook: Outbound Email": {
+        "main": [
+          [
+            {
+              "node": "Code: Normalize Outbound",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Normalize Outbound": {
+        "main": [
+          [
+            {
+              "node": "Code: Check Duplicate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Check Duplicate": {
+        "main": [
+          [
+            {
+              "node": "Postgres: Check Duplicate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Postgres: Check Duplicate": {
+        "main": [
+          [
+            {
+              "node": "IF: Not Duplicate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "IF: Not Duplicate": {
+        "main": [
+          [
+            {
+              "node": "Postgres: Thread Match",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          []
+        ]
+      },
+      "Postgres: Thread Match": {
+        "main": [
+          [
+            {
+              "node": "IF: Thread Matched",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "IF: Thread Matched": {
+        "main": [
+          [
+            {
+              "node": "Code: Use Thread Match",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Postgres: Get Active Deals",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Use Thread Match": {
+        "main": [
+          [
+            {
+              "node": "Code: Build Chunks",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "Code: Split Attachments",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Postgres: Get Active Deals": {
+        "main": [
+          [
+            {
+              "node": "Postgres: Get Recent Corrections",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Postgres: Get Recent Corrections": {
+        "main": [
+          [
+            {
+              "node": "Code: Build Classify Request",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Build Classify Request": {
+        "main": [
+          [
+            {
+              "node": "HTTP: Classify Outbound",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "HTTP: Classify Outbound": {
+        "main": [
+          [
+            {
+              "node": "Code: Parse Classification",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Parse Classification": {
+        "main": [
+          [
+            {
+              "node": "IF: Not Noise",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "IF: Not Noise": {
+        "main": [
+          [
+            {
+              "node": "Code: Build Chunks",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "Code: Split Attachments",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          []
+        ]
+      },
+      "Code: Build Chunks": {
+        "main": [
+          [
+            {
+              "node": "Postgres: Log Ingestion",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Postgres: Log Ingestion": {
+        "main": [
+          [
+            {
+              "node": "HTTP: Embed Chunk",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "HTTP: Embed Chunk": {
+        "main": [
+          [
+            {
+              "node": "Code: Build Qdrant Point",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Build Qdrant Point": {
+        "main": [
+          [
+            {
+              "node": "HTTP: Qdrant Upsert",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Split Attachments": {
+        "main": [
+          [
+            {
+              "node": "IF: Is PDF",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "IF: Is PDF": {
+        "main": [
+          [
+            {
+              "node": "Code: Decode PDF Binary",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Route Attachment Type",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Decode PDF Binary": {
+        "main": [
+          [
+            {
+              "node": "Extract from File (PDF)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Extract from File (PDF)": {
+        "main": [
+          [
+            {
+              "node": "Code: Merge Extracted Text",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Route Attachment Type": {
+        "main": [
+          [
+            {
+              "node": "Code: Extract PPTX",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Code: Decode CSV Binary",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Code: Decode XLSX Binary",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Code: Extract DOCX",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Extract PPTX": {
+        "main": [
+          [
+            {
+              "node": "Code: Merge Extracted Text",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Decode CSV Binary": {
+        "main": [
+          [
+            {
+              "node": "Extract from File (CSV)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Extract from File (CSV)": {
+        "main": [
+          [
+            {
+              "node": "Code: Merge Extracted Text",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Decode XLSX Binary": {
+        "main": [
+          [
+            {
+              "node": "Extract from File (XLSX)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Extract from File (XLSX)": {
+        "main": [
+          [
+            {
+              "node": "Code: Merge Extracted Text",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Extract DOCX": {
+        "main": [
+          [
+            {
+              "node": "Code: Merge Extracted Text",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Merge Extracted Text": {
+        "main": [
+          [
+            {
+              "node": "Code: Build Attachment Chunks",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Build Attachment Chunks": {
+        "main": [
+          [
+            {
+              "node": "Postgres: Log Attachment",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Postgres: Log Attachment": {
+        "main": [
+          [
+            {
+              "node": "HTTP: Embed Attachment Chunk",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "HTTP: Embed Attachment Chunk": {
+        "main": [
+          [
+            {
+              "node": "Code: Build Attachment Qdrant Point",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Build Attachment Qdrant Point": {
+        "main": [
+          [
+            {
+              "node": "HTTP: Qdrant Upsert Attachment",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "authors": "Randall raustinholland@gmail.com",
+    "name": null,
+    "description": null,
+    "autosaved": false,
+    "workflowPublishHistory": [
+      {
+        "createdAt": "2026-03-11T06:14:50.391Z",
+        "id": 1037,
+        "workflowId": "5wsaszM2mUti64h6",
+        "versionId": "a67eff48-9d1c-4bd6-91e2-a07fbf1e30fb",
+        "event": "deactivated",
+        "userId": "8a968d0b-280d-4856-b867-bed874846716"
+      },
+      {
+        "createdAt": "2026-03-11T06:14:50.405Z",
+        "id": 1038,
+        "workflowId": "5wsaszM2mUti64h6",
+        "versionId": "a67eff48-9d1c-4bd6-91e2-a07fbf1e30fb",
+        "event": "activated",
+        "userId": "8a968d0b-280d-4856-b867-bed874846716"
+      }
+    ]
+  }
+}

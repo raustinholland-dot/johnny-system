@@ -1,0 +1,899 @@
+{
+  "updatedAt": "2026-03-12T19:22:30.253Z",
+  "createdAt": "2026-03-12T16:43:41.265Z",
+  "id": "piaR6UWqXyzSedLa",
+  "name": "CW-20: Error Watchdog",
+  "description": null,
+  "active": true,
+  "isArchived": false,
+  "nodes": [
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Schedule: Every 5 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        400
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/5 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "a1b2c3d4-0002-4000-8000-000000000002",
+      "name": "Code: Build Error Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        400
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const query = `SELECT id, workflow_name, node_name, error_message, severity, deal_id, created_at FROM workflow_errors WHERE acknowledged = false ORDER BY created_at DESC LIMIT 10`;\nreturn [{ json: { query } }];"
+      }
+    },
+    {
+      "id": "a1b2c3d4-0003-4000-8000-000000000003",
+      "name": "Postgres: Check Errors",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        720,
+        400
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.query }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "WwO5ZGy91Fw5lSFo",
+          "name": "Clearwater Postgres"
+        }
+      }
+    },
+    {
+      "id": "a1b2c3d4-0004-4000-8000-000000000004",
+      "name": "HTTP: Check Error Executions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        600
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "http://localhost:5678/api/v1/executions?status=error&limit=10",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-N8N-API-KEY",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI4YTk2OGQwYi0yODBkLTQ4NTYtYjg2Ny1iZWQ4NzQ4NDY3MTYiLCJpc3MiOiJuOG4iLCJhdWQiOiJwdWJsaWMtYXBpIiwianRpIjoiZDI4ODVjNjYtOTZmMi00YWJiLTg5YTYtMTBmYmVkMTQwODI4IiwiaWF0IjoxNzcyMTg0MzQ0LCJleHAiOjE3Nzk5NDA4MDB9.MRTQ76gXhGXUAFdVqiOOnQ5P7jx_Dy6HC7UWMtYtWIk"
+            }
+          ]
+        },
+        "sendBody": false,
+        "options": {}
+      }
+    },
+    {
+      "id": "a1b2c3d4-0005-4000-8000-000000000005",
+      "name": "Code: Triage Errors",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        400
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Gather Postgres workflow_errors\nconst pgItems = $('Postgres: Check Errors').all().map(i => i.json);\n// Gather n8n execution errors\nconst execRaw = $('HTTP: Check Error Executions').first().json;\nconst execErrors = (execRaw.data || execRaw.results || []);\n\n// --- Triage workflow_errors ---\nconst noiseIds = [];  // IDs to auto-acknowledge\nconst realErrors = [];\n\nfor (const err of pgItems) {\n  if (!err.id) continue; // empty result set\n  const msg = (err.error_message || '').toLowerCase();\n  const sev = (err.severity || '').toLowerCase();\n\n  // Noise patterns: non-error severity, or known harmless messages\n  if (sev !== 'error' && sev !== 'critical') {\n    noiseIds.push(err.id);\n    continue;\n  }\n  if (msg.includes('unknown webhook') || msg.includes('webhook not found')) {\n    noiseIds.push(err.id);\n    continue;\n  }\n  realErrors.push(err);\n}\n\n// --- Triage execution errors ---\nconst CRITICAL_WORKFLOWS = {\n  'oOnzLBeQzu5M7nc4': 'CW-02 Analyst',\n  'G6kZgyHCK0qHNhRj': 'CW-01 Ingestion',\n  'K2i48dUP1MgYXQzA': 'CW-05 Ghostwriter',\n  'ZS64jSadlOIPrert': 'CW-03 Concierge',\n  '8ygX3a6Qr6fTsG8K': 'CW-16 Alert Handler',\n  'ZT0b4KVNggCp7XjX': 'CW-12 Calendar Sync',\n  '5wsaszM2mUti64h6': 'CW-17 Outbound Ingestion'\n};\n\nconst now = Date.now();\nconst tenMinAgo = now - 10 * 60 * 1000;\nconst recentExecErrors = [];\nconst noiseExecIds = [];\n\nfor (const exec of execErrors) {\n  const stoppedAt = exec.stoppedAt ? new Date(exec.stoppedAt).getTime() : 0;\n  const startedAt = exec.startedAt ? new Date(exec.startedAt).getTime() : 0;\n  if (stoppedAt && stoppedAt < tenMinAgo) continue;\n  if (!stoppedAt && startedAt < tenMinAgo) continue;\n\n  const errMsg = (exec.error?.message || exec.errorMessage || '').toLowerCase();\n\n  // Noise pattern 1: unknown/unregistered webhook\n  if (errMsg.includes('unknown webhook') || errMsg.includes('not registered')) {\n    noiseExecIds.push(exec.id);\n    continue;\n  }\n\n  // Noise pattern 2: PA duplicate webhook crash \u2014 finished=false, no error msg, mode=webhook\n  // These are Power Automate sending duplicate HTTP requests; n8n processes one, others crash empty\n  if (exec.finished === false && !errMsg && exec.mode === 'webhook') {\n    noiseExecIds.push(exec.id);\n    continue;\n  }\n\n  // Noise pattern 3: crashed with no error and 0ms duration (orphaned webhook hit)\n  if ((exec.status === 'crashed' || exec.status === 'error') && !errMsg && exec.finished === false) {\n    noiseExecIds.push(exec.id);\n    continue;\n  }\n\n  recentExecErrors.push({\n    id: exec.id,\n    workflowId: exec.workflowId,\n    workflowName: CRITICAL_WORKFLOWS[exec.workflowId] || exec.workflowName || exec.workflowId,\n    error: errMsg.substring(0, 120),\n    stoppedAt: exec.stoppedAt\n  });\n}\n\n// --- Build summary ---\nconst totalReal = realErrors.length + recentExecErrors.length;\nconst totalNoise = noiseIds.length + noiseExecIds.length;\n\nlet action = 'none';\nlet summary = '';\n\nif (totalReal > 0) {\n  action = 'alert';\n  const lines = [];\n  for (const e of realErrors) {\n    lines.push(`[DB] ${e.workflow_name || 'unknown'} / ${e.node_name || ''}: ${(e.error_message || '').substring(0, 80)}`);\n  }\n  for (const e of recentExecErrors) {\n    lines.push(`[EXEC] ${e.workflowName}: ${e.error}`);\n  }\n  summary = `${totalReal} real error(s) detected:\\n${lines.join('\\n')}`;\n  if (totalNoise > 0) summary += `\\n(${totalNoise} noise items auto-cleaned)`;\n} else if (totalNoise > 0) {\n  action = 'clean';\n  summary = `${totalNoise} noise item(s) auto-cleaned. No real errors.`;\n} else {\n  action = 'none';\n  summary = 'All clear. No errors detected.';\n}\n\n\n// --- Build auto-remediation actions ---\nconst remediations = [];\n\n// Remediation 1: Delete crashed/error executions with empty runData (PA duplicates, orphaned webhooks)\nfor (const exec of execErrors) {\n  const stoppedAt = exec.stoppedAt ? new Date(exec.stoppedAt).getTime() : 0;\n  const startedAt = exec.startedAt ? new Date(exec.startedAt).getTime() : 0;\n  if (stoppedAt && stoppedAt < tenMinAgo) continue;\n  if (!stoppedAt && startedAt < tenMinAgo) continue;\n  \n  const errMsg = (exec.error?.message || exec.errorMessage || '').toLowerCase();\n  \n  // Delete any crashed/empty execution (noise)\n  if (exec.finished === false && !errMsg) {\n    remediations.push({ type: 'delete_execution', id: exec.id, reason: 'empty crashed execution' });\n  }\n  if (errMsg.includes('unknown webhook') || errMsg.includes('not registered')) {\n    remediations.push({ type: 'delete_execution', id: exec.id, reason: 'orphaned webhook' });\n  }\n}\n\n// Remediation 2: If a critical workflow has repeated real errors, deactivate/reactivate to re-register webhooks\nconst errorsByWorkflow = {};\nfor (const e of recentExecErrors) {\n  if (!errorsByWorkflow[e.workflowId]) errorsByWorkflow[e.workflowId] = 0;\n  errorsByWorkflow[e.workflowId]++;\n}\nfor (const [wfId, count] of Object.entries(errorsByWorkflow)) {\n  if (count >= 3 && CRITICAL_WORKFLOWS[wfId]) {\n    remediations.push({ type: 'reregister_webhook', workflowId: wfId, name: CRITICAL_WORKFLOWS[wfId], reason: `${count} errors in 10 min` });\n  }\n}\n\nreturn [{\n  json: {\n    action,\n    summary,\n    error_count: totalReal,\n    noise_count: totalNoise,\n    workflow_error_ids_to_ack: noiseIds,\n    execution_noise_ids: noiseExecIds,\n    remediations\n  }\n}];"
+      }
+    },
+    {
+      "id": "a1b2c3d4-0006-4000-8000-000000000006",
+      "name": "IF: Has Real Errors?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "a1b2c3d4-cond-0001-8000-000000000001",
+              "leftValue": "={{ $json.action }}",
+              "rightValue": "alert",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a1b2c3d4-0007-4000-8000-000000000007",
+      "name": "HTTP: Send Pushover Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1560,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.pushover.net/1/messages.json",
+        "sendHeaders": false,
+        "sendBody": true,
+        "specifyBody": "keypair",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "token",
+              "value": "a4fzbepw4phpxn5kirrvewcv7di5nh"
+            },
+            {
+              "name": "user",
+              "value": "ur5bbr58fnkhocxaqsgowdq4hz393h"
+            },
+            {
+              "name": "title",
+              "value": "\u26a0\ufe0f System Error Detected"
+            },
+            {
+              "name": "message",
+              "value": "={{ $('Code: Triage Errors').first().json.summary }}"
+            },
+            {
+              "name": "priority",
+              "value": "0"
+            },
+            {
+              "name": "sound",
+              "value": "pushover"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a1b2c3d4-0008-4000-8000-000000000008",
+      "name": "Code: Build Cleanup SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        500
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const triageData = $('Code: Triage Errors').first().json;\nconst idsToAck = triageData.workflow_error_ids_to_ack || [];\n\nif (idsToAck.length === 0) {\n  return [{ json: { query: null, skip: true, message: 'No noise IDs to acknowledge' } }];\n}\n\n// Build safe parameterized-style query (IDs are integers from Postgres)\nconst idList = idsToAck.map(id => parseInt(id, 10)).filter(id => !isNaN(id)).join(', ');\n\nif (!idList) {\n  return [{ json: { query: null, skip: true, message: 'No valid integer IDs to acknowledge' } }];\n}\n\nconst query = `UPDATE workflow_errors SET acknowledged = true WHERE id IN (${idList})`;\n\nconst execNoiseIds = triageData.execution_noise_ids || [];\nlet note = '';\nif (execNoiseIds.length > 0) {\n  note = `Note: ${execNoiseIds.length} n8n execution noise error(s) detected (IDs: ${execNoiseIds.join(', ')}). These are in the n8n DB and cannot be cleaned from clearwater_deals.`;\n}\n\nreturn [{ json: { query, skip: false, ack_count: idsToAck.length, note } }];"
+      }
+    },
+    {
+      "id": "a1b2c3d4-0009-4000-8000-000000000009",
+      "name": "IF: Has Noise to Clean?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1820,
+        500
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "a1b2c3d4-cond-0002-8000-000000000002",
+              "leftValue": "={{ $json.skip }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a1b2c3d4-0010-4000-8000-000000000010",
+      "name": "Postgres: Auto-Acknowledge",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2080,
+        440
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.query }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "WwO5ZGy91Fw5lSFo",
+          "name": "Clearwater Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const triage = $('Code: Triage Errors').first().json;\nconst remediations = triage.remediations || [];\n\nif (remediations.length === 0) {\n  return [{ json: { has_remediations: false, actions: [] } }];\n}\n\n// Group by type\nconst deleteIds = remediations\n  .filter(r => r.type === 'delete_execution')\n  .map(r => r.id);\n\nconst reregister = remediations\n  .filter(r => r.type === 'reregister_webhook');\n\nconst actions = [];\n\n// Build delete actions \u2014 one API call per execution\nfor (const id of deleteIds) {\n  actions.push({ type: 'delete', executionId: String(id) });\n}\n\n// Build reregister actions\nfor (const r of reregister) {\n  actions.push({ type: 'reregister', workflowId: r.workflowId, name: r.name, reason: r.reason });\n}\n\nreturn [{ json: { \n  has_remediations: true, \n  delete_count: deleteIds.length,\n  reregister_count: reregister.length,\n  delete_ids: deleteIds,\n  reregister_workflows: reregister,\n  summary: `Auto-remediation: ${deleteIds.length} executions to delete, ${reregister.length} webhooks to re-register`\n} }];",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "a1b2c3d4-0011-4000-8000-000000000011",
+      "name": "Code: Build Remediation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const triage = $('Code: Build Remediation').first().json;\nconst deleteIds = triage.delete_ids || [];\n\nif (deleteIds.length === 0) {\n  return [{ json: { deleted: 0 } }];\n}\n\nconst apiKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI4YTk2OGQwYi0yODBkLTQ4NTYtYjg2Ny1iZWQ4NzQ4NDY3MTYiLCJpc3MiOiJuOG4iLCJhdWQiOiJwdWJsaWMtYXBpIiwianRpIjoiZDI4ODVjNjYtOTZmMi00YWJiLTg5YTYtMTBmYmVkMTQwODI4IiwiaWF0IjoxNzcyMTg0MzQ0LCJleHAiOjE3Nzk5NDA4MDB9.MRTQ76gXhGXUAFdVqiOOnQ5P7jx_Dy6HC7UWMtYtWIk';\nlet deleted = 0;\nlet failed = 0;\n\nfor (const id of deleteIds) {\n  try {\n    await this.helpers.httpRequest({\n      method: 'DELETE',\n      url: `http://localhost:5678/api/v1/executions/${id}`,\n      headers: { 'X-N8N-API-KEY': apiKey },\n      json: true\n    });\n    deleted++;\n  } catch (err) {\n    failed++;\n  }\n}\n\nreturn [{ json: { deleted, failed, total: deleteIds.length } }];",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "a1b2c3d4-0012-4000-8000-000000000012",
+      "name": "Code: Delete Noise Executions",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const triage = $('Code: Build Remediation').first().json;\nconst workflows = triage.reregister_workflows || [];\n\nif (workflows.length === 0) {\n  return [{ json: { reregistered: 0 } }];\n}\n\nconst apiKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI4YTk2OGQwYi0yODBkLTQ4NTYtYjg2Ny1iZWQ4NzQ4NDY3MTYiLCJpc3MiOiJuOG4iLCJhdWQiOiJwdWJsaWMtYXBpIiwianRpIjoiZDI4ODVjNjYtOTZmMi00YWJiLTg5YTYtMTBmYmVkMTQwODI4IiwiaWF0IjoxNzcyMTg0MzQ0LCJleHAiOjE3Nzk5NDA4MDB9.MRTQ76gXhGXUAFdVqiOOnQ5P7jx_Dy6HC7UWMtYtWIk';\nconst headers = { 'X-N8N-API-KEY': apiKey, 'Content-Type': 'application/json' };\nconst results = [];\n\nfor (const wf of workflows) {\n  try {\n    // Deactivate\n    const deactResp = await this.helpers.httpRequest({\n      method: 'PATCH',\n      url: `http://localhost:5678/api/v1/workflows/${wf.workflowId}`,\n      headers,\n      body: { active: false },\n      json: true\n    });\n    \n    // Wait 2 seconds\n    await new Promise(resolve => setTimeout(resolve, 2000));\n    \n    // Reactivate\n    const actResp = await this.helpers.httpRequest({\n      method: 'PATCH',\n      url: `http://localhost:5678/api/v1/workflows/${wf.workflowId}`,\n      headers,\n      body: { active: true },\n      json: true\n    });\n    \n    results.push({ workflowId: wf.workflowId, name: wf.name, status: 'reregistered' });\n  } catch (err) {\n    results.push({ workflowId: wf.workflowId, name: wf.name, status: 'failed', error: err.message });\n  }\n}\n\nreturn [{ json: { reregistered: results.length, results } }];",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "a1b2c3d4-0013-4000-8000-000000000013",
+      "name": "Code: Reregister Webhooks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "rem-check",
+              "leftValue": "={{ $json.has_remediations }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "a1b2c3d4-0014-4000-8000-000000000014",
+      "name": "IF: Has Remediations?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        500
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule: Every 5 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Code: Build Error Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Build Error Query": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Check Errors",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "HTTP: Check Error Executions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres: Check Errors": {
+      "main": [
+        [
+          {
+            "node": "Code: Triage Errors",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Check Error Executions": {
+      "main": [
+        [
+          {
+            "node": "Code: Triage Errors",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Triage Errors": {
+      "main": [
+        [
+          {
+            "node": "IF: Has Real Errors?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Code: Build Remediation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Has Real Errors?": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Send Pushover Alert",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Code: Build Cleanup SQL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code: Build Cleanup SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Send Pushover Alert": {
+      "main": [
+        []
+      ]
+    },
+    "Code: Build Cleanup SQL": {
+      "main": [
+        [
+          {
+            "node": "IF: Has Noise to Clean?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Has Noise to Clean?": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Auto-Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Code: Build Remediation": {
+      "main": [
+        [
+          {
+            "node": "IF: Has Remediations?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Has Remediations?": {
+      "main": [
+        [
+          {
+            "node": "Code: Delete Noise Executions",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Code: Reregister Webhooks",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Code: Reregister Webhooks": {
+      "main": [
+        []
+      ]
+    },
+    "Code: Delete Noise Executions": {
+      "main": [
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "staticData": {
+    "node:Schedule: Every 5 Minutes": {
+      "recurrenceRules": []
+    }
+  },
+  "meta": null,
+  "pinData": null,
+  "versionId": "6c86b665-12e0-4776-ad48-4e2864d177e2",
+  "activeVersionId": "6c86b665-12e0-4776-ad48-4e2864d177e2",
+  "versionCounter": 8,
+  "triggerCount": 1,
+  "shared": [
+    {
+      "updatedAt": "2026-03-12T16:43:41.265Z",
+      "createdAt": "2026-03-12T16:43:41.265Z",
+      "role": "workflow:owner",
+      "workflowId": "piaR6UWqXyzSedLa",
+      "projectId": "AyFYj8ev1hBER3zO",
+      "project": {
+        "updatedAt": "2026-02-26T09:07:37.733Z",
+        "createdAt": "2026-02-26T07:53:31.019Z",
+        "id": "AyFYj8ev1hBER3zO",
+        "name": "Randall raustinholland@gmail.com <raustinholland@gmail.com>",
+        "type": "personal",
+        "icon": null,
+        "description": null,
+        "creatorId": "8a968d0b-280d-4856-b867-bed874846716"
+      }
+    }
+  ],
+  "tags": [],
+  "activeVersion": {
+    "updatedAt": "2026-03-12T19:22:30.257Z",
+    "createdAt": "2026-03-12T19:22:30.257Z",
+    "versionId": "6c86b665-12e0-4776-ad48-4e2864d177e2",
+    "workflowId": "piaR6UWqXyzSedLa",
+    "nodes": [
+      {
+        "id": "a1b2c3d4-0001-4000-8000-000000000001",
+        "name": "Schedule: Every 5 Minutes",
+        "type": "n8n-nodes-base.scheduleTrigger",
+        "typeVersion": 1.2,
+        "position": [
+          200,
+          400
+        ],
+        "parameters": {
+          "rule": {
+            "interval": [
+              {
+                "field": "cronExpression",
+                "expression": "*/5 * * * *"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "a1b2c3d4-0002-4000-8000-000000000002",
+        "name": "Code: Build Error Query",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          460,
+          400
+        ],
+        "parameters": {
+          "mode": "runOnceForAllItems",
+          "language": "javaScript",
+          "jsCode": "const query = `SELECT id, workflow_name, node_name, error_message, severity, deal_id, created_at FROM workflow_errors WHERE acknowledged = false ORDER BY created_at DESC LIMIT 10`;\nreturn [{ json: { query } }];"
+        }
+      },
+      {
+        "id": "a1b2c3d4-0003-4000-8000-000000000003",
+        "name": "Postgres: Check Errors",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.6,
+        "position": [
+          720,
+          400
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "={{ $json.query }}",
+          "options": {}
+        },
+        "credentials": {
+          "postgres": {
+            "id": "WwO5ZGy91Fw5lSFo",
+            "name": "Clearwater Postgres"
+          }
+        }
+      },
+      {
+        "id": "a1b2c3d4-0004-4000-8000-000000000004",
+        "name": "HTTP: Check Error Executions",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          720,
+          600
+        ],
+        "parameters": {
+          "method": "GET",
+          "url": "http://localhost:5678/api/v1/executions?status=error&limit=10",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-N8N-API-KEY",
+                "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI4YTk2OGQwYi0yODBkLTQ4NTYtYjg2Ny1iZWQ4NzQ4NDY3MTYiLCJpc3MiOiJuOG4iLCJhdWQiOiJwdWJsaWMtYXBpIiwianRpIjoiZDI4ODVjNjYtOTZmMi00YWJiLTg5YTYtMTBmYmVkMTQwODI4IiwiaWF0IjoxNzcyMTg0MzQ0LCJleHAiOjE3Nzk5NDA4MDB9.MRTQ76gXhGXUAFdVqiOOnQ5P7jx_Dy6HC7UWMtYtWIk"
+              }
+            ]
+          },
+          "sendBody": false,
+          "options": {}
+        }
+      },
+      {
+        "id": "a1b2c3d4-0005-4000-8000-000000000005",
+        "name": "Code: Triage Errors",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1000,
+          400
+        ],
+        "parameters": {
+          "mode": "runOnceForAllItems",
+          "language": "javaScript",
+          "jsCode": "// Gather Postgres workflow_errors\nconst pgItems = $('Postgres: Check Errors').all().map(i => i.json);\n// Gather n8n execution errors\nconst execRaw = $('HTTP: Check Error Executions').first().json;\nconst execErrors = (execRaw.data || execRaw.results || []);\n\n// --- Triage workflow_errors ---\nconst noiseIds = [];  // IDs to auto-acknowledge\nconst realErrors = [];\n\nfor (const err of pgItems) {\n  if (!err.id) continue; // empty result set\n  const msg = (err.error_message || '').toLowerCase();\n  const sev = (err.severity || '').toLowerCase();\n\n  // Noise patterns: non-error severity, or known harmless messages\n  if (sev !== 'error' && sev !== 'critical') {\n    noiseIds.push(err.id);\n    continue;\n  }\n  if (msg.includes('unknown webhook') || msg.includes('webhook not found')) {\n    noiseIds.push(err.id);\n    continue;\n  }\n  realErrors.push(err);\n}\n\n// --- Triage execution errors ---\nconst CRITICAL_WORKFLOWS = {\n  'oOnzLBeQzu5M7nc4': 'CW-02 Analyst',\n  'G6kZgyHCK0qHNhRj': 'CW-01 Ingestion',\n  'K2i48dUP1MgYXQzA': 'CW-05 Ghostwriter',\n  'ZS64jSadlOIPrert': 'CW-03 Concierge',\n  '8ygX3a6Qr6fTsG8K': 'CW-16 Alert Handler',\n  'ZT0b4KVNggCp7XjX': 'CW-12 Calendar Sync',\n  '5wsaszM2mUti64h6': 'CW-17 Outbound Ingestion'\n};\n\nconst now = Date.now();\nconst tenMinAgo = now - 10 * 60 * 1000;\nconst recentExecErrors = [];\nconst noiseExecIds = [];\n\nfor (const exec of execErrors) {\n  const stoppedAt = exec.stoppedAt ? new Date(exec.stoppedAt).getTime() : 0;\n  const startedAt = exec.startedAt ? new Date(exec.startedAt).getTime() : 0;\n  if (stoppedAt && stoppedAt < tenMinAgo) continue;\n  if (!stoppedAt && startedAt < tenMinAgo) continue;\n\n  const errMsg = (exec.error?.message || exec.errorMessage || '').toLowerCase();\n\n  // Noise pattern 1: unknown/unregistered webhook\n  if (errMsg.includes('unknown webhook') || errMsg.includes('not registered')) {\n    noiseExecIds.push(exec.id);\n    continue;\n  }\n\n  // Noise pattern 2: PA duplicate webhook crash \u2014 finished=false, no error msg, mode=webhook\n  // These are Power Automate sending duplicate HTTP requests; n8n processes one, others crash empty\n  if (exec.finished === false && !errMsg && exec.mode === 'webhook') {\n    noiseExecIds.push(exec.id);\n    continue;\n  }\n\n  // Noise pattern 3: crashed with no error and 0ms duration (orphaned webhook hit)\n  if ((exec.status === 'crashed' || exec.status === 'error') && !errMsg && exec.finished === false) {\n    noiseExecIds.push(exec.id);\n    continue;\n  }\n\n  recentExecErrors.push({\n    id: exec.id,\n    workflowId: exec.workflowId,\n    workflowName: CRITICAL_WORKFLOWS[exec.workflowId] || exec.workflowName || exec.workflowId,\n    error: errMsg.substring(0, 120),\n    stoppedAt: exec.stoppedAt\n  });\n}\n\n// --- Build summary ---\nconst totalReal = realErrors.length + recentExecErrors.length;\nconst totalNoise = noiseIds.length + noiseExecIds.length;\n\nlet action = 'none';\nlet summary = '';\n\nif (totalReal > 0) {\n  action = 'alert';\n  const lines = [];\n  for (const e of realErrors) {\n    lines.push(`[DB] ${e.workflow_name || 'unknown'} / ${e.node_name || ''}: ${(e.error_message || '').substring(0, 80)}`);\n  }\n  for (const e of recentExecErrors) {\n    lines.push(`[EXEC] ${e.workflowName}: ${e.error}`);\n  }\n  summary = `${totalReal} real error(s) detected:\\n${lines.join('\\n')}`;\n  if (totalNoise > 0) summary += `\\n(${totalNoise} noise items auto-cleaned)`;\n} else if (totalNoise > 0) {\n  action = 'clean';\n  summary = `${totalNoise} noise item(s) auto-cleaned. No real errors.`;\n} else {\n  action = 'none';\n  summary = 'All clear. No errors detected.';\n}\n\nreturn [{\n  json: {\n    action,\n    summary,\n    error_count: totalReal,\n    noise_count: totalNoise,\n    workflow_error_ids_to_ack: noiseIds,\n    execution_noise_ids: noiseExecIds\n  }\n}];\n"
+        }
+      },
+      {
+        "id": "a1b2c3d4-0006-4000-8000-000000000006",
+        "name": "IF: Has Real Errors?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2,
+        "position": [
+          1280,
+          400
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "leftValue": "",
+              "typeValidation": "loose"
+            },
+            "conditions": [
+              {
+                "id": "a1b2c3d4-cond-0001-8000-000000000001",
+                "leftValue": "={{ $json.action }}",
+                "rightValue": "alert",
+                "operator": {
+                  "type": "string",
+                  "operation": "equals"
+                }
+              }
+            ],
+            "combinator": "and"
+          },
+          "options": {}
+        }
+      },
+      {
+        "id": "a1b2c3d4-0007-4000-8000-000000000007",
+        "name": "HTTP: Send Pushover Alert",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          1560,
+          300
+        ],
+        "parameters": {
+          "method": "POST",
+          "url": "https://api.pushover.net/1/messages.json",
+          "sendHeaders": false,
+          "sendBody": true,
+          "specifyBody": "keypair",
+          "bodyParameters": {
+            "parameters": [
+              {
+                "name": "token",
+                "value": "a4fzbepw4phpxn5kirrvewcv7di5nh"
+              },
+              {
+                "name": "user",
+                "value": "ur5bbr58fnkhocxaqsgowdq4hz393h"
+              },
+              {
+                "name": "title",
+                "value": "\u26a0\ufe0f System Error Detected"
+              },
+              {
+                "name": "message",
+                "value": "={{ $('Code: Triage Errors').first().json.summary }}"
+              },
+              {
+                "name": "priority",
+                "value": "0"
+              },
+              {
+                "name": "sound",
+                "value": "pushover"
+              }
+            ]
+          },
+          "options": {}
+        }
+      },
+      {
+        "id": "a1b2c3d4-0008-4000-8000-000000000008",
+        "name": "Code: Build Cleanup SQL",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1560,
+          500
+        ],
+        "parameters": {
+          "mode": "runOnceForAllItems",
+          "language": "javaScript",
+          "jsCode": "const triageData = $('Code: Triage Errors').first().json;\nconst idsToAck = triageData.workflow_error_ids_to_ack || [];\n\nif (idsToAck.length === 0) {\n  return [{ json: { query: null, skip: true, message: 'No noise IDs to acknowledge' } }];\n}\n\n// Build safe parameterized-style query (IDs are integers from Postgres)\nconst idList = idsToAck.map(id => parseInt(id, 10)).filter(id => !isNaN(id)).join(', ');\n\nif (!idList) {\n  return [{ json: { query: null, skip: true, message: 'No valid integer IDs to acknowledge' } }];\n}\n\nconst query = `UPDATE workflow_errors SET acknowledged = true WHERE id IN (${idList})`;\n\nconst execNoiseIds = triageData.execution_noise_ids || [];\nlet note = '';\nif (execNoiseIds.length > 0) {\n  note = `Note: ${execNoiseIds.length} n8n execution noise error(s) detected (IDs: ${execNoiseIds.join(', ')}). These are in the n8n DB and cannot be cleaned from clearwater_deals.`;\n}\n\nreturn [{ json: { query, skip: false, ack_count: idsToAck.length, note } }];"
+        }
+      },
+      {
+        "id": "a1b2c3d4-0009-4000-8000-000000000009",
+        "name": "IF: Has Noise to Clean?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2,
+        "position": [
+          1820,
+          500
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "leftValue": "",
+              "typeValidation": "loose"
+            },
+            "conditions": [
+              {
+                "id": "a1b2c3d4-cond-0002-8000-000000000002",
+                "leftValue": "={{ $json.skip }}",
+                "rightValue": false,
+                "operator": {
+                  "type": "boolean",
+                  "operation": "equals"
+                }
+              }
+            ],
+            "combinator": "and"
+          },
+          "options": {}
+        }
+      },
+      {
+        "id": "a1b2c3d4-0010-4000-8000-000000000010",
+        "name": "Postgres: Auto-Acknowledge",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.6,
+        "position": [
+          2080,
+          440
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "={{ $json.query }}",
+          "options": {}
+        },
+        "credentials": {
+          "postgres": {
+            "id": "WwO5ZGy91Fw5lSFo",
+            "name": "Clearwater Postgres"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Schedule: Every 5 Minutes": {
+        "main": [
+          [
+            {
+              "node": "Code: Build Error Query",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Build Error Query": {
+        "main": [
+          [
+            {
+              "node": "Postgres: Check Errors",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "HTTP: Check Error Executions",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Postgres: Check Errors": {
+        "main": [
+          [
+            {
+              "node": "Code: Triage Errors",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "HTTP: Check Error Executions": {
+        "main": [
+          [
+            {
+              "node": "Code: Triage Errors",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Code: Triage Errors": {
+        "main": [
+          [
+            {
+              "node": "IF: Has Real Errors?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "IF: Has Real Errors?": {
+        "main": [
+          [
+            {
+              "node": "HTTP: Send Pushover Alert",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "Code: Build Cleanup SQL",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Code: Build Cleanup SQL",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "HTTP: Send Pushover Alert": {
+        "main": [
+          []
+        ]
+      },
+      "Code: Build Cleanup SQL": {
+        "main": [
+          [
+            {
+              "node": "IF: Has Noise to Clean?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "IF: Has Noise to Clean?": {
+        "main": [
+          [
+            {
+              "node": "Postgres: Auto-Acknowledge",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          []
+        ]
+      }
+    },
+    "authors": "Randall raustinholland@gmail.com",
+    "name": null,
+    "description": null,
+    "autosaved": false,
+    "workflowPublishHistory": [
+      {
+        "createdAt": "2026-03-12T19:22:30.286Z",
+        "id": 1093,
+        "workflowId": "piaR6UWqXyzSedLa",
+        "versionId": "6c86b665-12e0-4776-ad48-4e2864d177e2",
+        "event": "deactivated",
+        "userId": "8a968d0b-280d-4856-b867-bed874846716"
+      },
+      {
+        "createdAt": "2026-03-12T19:22:30.307Z",
+        "id": 1094,
+        "workflowId": "piaR6UWqXyzSedLa",
+        "versionId": "6c86b665-12e0-4776-ad48-4e2864d177e2",
+        "event": "activated",
+        "userId": "8a968d0b-280d-4856-b867-bed874846716"
+      }
+    ]
+  }
+}
